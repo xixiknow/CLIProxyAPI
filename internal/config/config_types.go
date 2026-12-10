@@ -446,6 +446,14 @@ type CodexConfig struct {
 	// for Codex Sign in with ChatGPT (SIWC) OAuth authorization and API requests.
 	// Defaults to "CLIProxyAPI".
 	SignInWithChatGPTIdentifier string `yaml:"signin-with-chatgpt-identifier,omitempty" json:"signin-with-chatgpt-identifier,omitempty"`
+	// AllowSIWCForCodexClients allows native Codex clients (e.g. codex_cli_rs, codex-tui, codex-desktop, codex-acp)
+	// to use the nested SIWC credential when use_siwc is enabled instead of bypassing SIWC.
+	// OpenAI image endpoints still bypass SIWC. Default is false.
+	AllowSIWCForCodexClients bool `yaml:"allow-siwc-for-codex-clients,omitempty" json:"allow-siwc-for-codex-clients,omitempty"`
+	// EstimateSIWCCacheWriteTokens enables session-aware (per prompt_cache_key) estimation of
+	// usage.input_tokens_details.cache_write_tokens on SIWC Responses when upstream reports 0.
+	// Default is false.
+	EstimateSIWCCacheWriteTokens bool `yaml:"estimate-siwc-cache-write-tokens,omitempty" json:"estimate-siwc-cache-write-tokens,omitempty"`
 }
 
 // WebsocketCompressionEnabled reports whether WebSocket compression is enabled.

@@ -1048,6 +1048,8 @@ func headerValueFromHTTPHeader(headers http.Header, name string) string {
 }
 
 type codexClientRequestContextKey struct{}
+type codexAllowSIWCForCodexClientsContextKey struct{}
+type codexForceSIWCBypassContextKey struct{}
 
 // WithCodexClientRequest stores the resolved Codex client detection flag in ctx
 // so asynchronous post-request paths do not read a reused gin.Context.
@@ -1056,6 +1058,40 @@ func WithCodexClientRequest(ctx context.Context, isCodexClient bool) context.Con
 		ctx = context.Background()
 	}
 	return context.WithValue(ctx, codexClientRequestContextKey{}, isCodexClient)
+}
+
+// WithCodexAllowSIWCForCodexClients controls whether Codex client requests may use
+// the nested SIWC credential section when use_siwc is enabled.
+func WithCodexAllowSIWCForCodexClients(ctx context.Context, allow bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexAllowSIWCForCodexClientsContextKey{}, allow)
+}
+
+// WithCodexSIWCBypass forces a request (such as OpenAI image endpoints) to bypass SIWC
+// even when Codex clients are allowed to use SIWC.
+func WithCodexSIWCBypass(ctx context.Context, bypass bool) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, codexForceSIWCBypassContextKey{}, bypass)
+}
+
+func codexAllowSIWCForCodexClients(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	allow, _ := ctx.Value(codexAllowSIWCForCodexClientsContextKey{}).(bool)
+	return allow
+}
+
+func isCodexSIWCBypassed(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	bypass, _ := ctx.Value(codexForceSIWCBypassContextKey{}).(bool)
+	return bypass
 }
 
 // IsCodexClientRequest reports whether the request originates from a Codex client.
@@ -1079,12 +1115,16 @@ func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) boo
 }
 
 // IsCodexUseSIWCForRequest reports whether a request should use the nested SIWC credential section.
-// Requests from Codex clients ignore use_siwc and always use non-SIWC credentials.
+// Requests that explicitly bypass SIWC (such as image endpoints) always use non-SIWC credentials.
+// Requests from Codex clients ignore use_siwc unless WithCodexAllowSIWCForCodexClients(ctx, true) is set.
 func IsCodexUseSIWCForRequest(ctx context.Context, a *Auth, clientHeaders ...http.Header) bool {
 	if !IsCodexUseSIWC(a) {
 		return false
 	}
-	if IsCodexClientRequest(ctx, clientHeaders...) {
+	if isCodexSIWCBypassed(ctx) {
+		return false
+	}
+	if !codexAllowSIWCForCodexClients(ctx) && IsCodexClientRequest(ctx, clientHeaders...) {
 		return false
 	}
 	return true

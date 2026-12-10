@@ -1,0 +1,185 @@
+package executor
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/MoeForge/moego/ojson"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	_ "github.com/router-for-me/CLIProxyAPI/v8/internal/translator"
+	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/executor"
+	sdktranslator "github.com/router-for-me/CLIProxyAPI/v8/sdk/translator"
+)
+
+func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.T) {
+	var callNum atomic.Int32
+	var seenAuthHeaders []string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuthHeaders = append(seenAuthHeaders, r.Header.Get("Authorization"))
+		turn := callNum.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher, _ := w.(http.Flusher)
+
+		var inputTokens, cachedTokens int64
+		switch turn {
+		case 1:
+			// Cold write on /v1/responses
+			inputTokens, cachedTokens = 3335, 0
+		case 2:
+			// Warm hit on /v1/responses
+			inputTokens, cachedTokens = 3335, 3200
+		case 3:
+			// Shard jitter miss on /v1/responses (must not re-estimate write)
+			inputTokens, cachedTokens = 3335, 0
+		case 4:
+			// Cold write on /v1/chat/completions
+			inputTokens, cachedTokens = 2100, 0
+		default:
+			inputTokens, cachedTokens = 2100, 2048
+		}
+
+		cacheKey := "codex-cli-siwc-resp-key"
+		if turn >= 4 {
+			cacheKey = "codex-cli-siwc-chat-key"
+		}
+
+		completed := fmt.Sprintf(
+			`{"type":"response.completed","response":{"id":"resp_%d","object":"response","status":"completed","model":"gpt-6-sol","prompt_cache_key":%q,"output":[{"id":"msg_%d","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],"usage":{"input_tokens":%d,"output_tokens":5,"total_tokens":%d,"input_tokens_details":{"cached_tokens":%d,"cache_write_tokens":0}}}}`,
+			turn, cacheKey, turn, inputTokens, inputTokens+5, cachedTokens,
+		)
+		_, _ = fmt.Fprintf(w, "event: response.completed\ndata: %s\n\n", completed)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}))
+	defer server.Close()
+
+	cfg := &config.Config{
+		Codex: config.CodexConfig{
+			AllowSIWCForCodexClients:     true,
+			EstimateSIWCCacheWriteTokens: true,
+		},
+	}
+	exec := NewCodexExecutor(cfg)
+	auth := &cliproxyauth.Auth{
+		ID:       "codex-siwc-est-test.json",
+		Provider: "codex",
+		Attributes: map[string]string{
+			"base_url": server.URL,
+		},
+		Metadata: map[string]any{
+			"access_token": "oauth-outer-token",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token": "siwc-inner-token",
+			},
+		},
+	}
+
+	codexHeaders := http.Header{
+		"User-Agent": []string{"codex_cli_rs/0.1.0"},
+	}
+
+	respPayload := []byte(`{"model":"gpt-6-sol","prompt_cache_key":"codex-cli-siwc-resp-key","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
+
+	// Turn 1: Codex client uses SIWC and gets estimated cache_write_tokens = 3328.
+	res1, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gpt-6-sol",
+		Payload: respPayload,
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAIResponse,
+		Headers:      codexHeaders,
+	})
+	if err != nil {
+		t.Fatalf("turn 1 Execute error: %v", err)
+	}
+	if got := ojson.GetBytesNoCopy(res1.Payload, "usage.input_tokens_details.cache_write_tokens").Int(); got != 3328 {
+		t.Fatalf("turn 1 responses cache_write_tokens = %d, want 3328 (payload=%s)", got, string(res1.Payload))
+	}
+
+	// Turn 2 (stream): Warm hit -> cache_write_tokens = 0.
+	streamRes2, err := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gpt-6-sol",
+		Payload: respPayload,
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAIResponse,
+		Stream:       true,
+		Headers:      codexHeaders,
+	})
+	if err != nil {
+		t.Fatalf("turn 2 ExecuteStream error: %v", err)
+	}
+	var turn2Completed []byte
+	for chunk := range streamRes2.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("turn 2 stream chunk error: %v", chunk.Err)
+		}
+		if strings.Contains(string(chunk.Payload), "response.completed") {
+			turn2Completed = chunk.Payload
+		}
+	}
+	if len(turn2Completed) == 0 {
+		t.Fatal("turn 2 did not emit response.completed chunk")
+	}
+	if got := ojson.GetBytesNoCopy(trimSSEDataPrefix(turn2Completed), "response.usage.input_tokens_details.cache_write_tokens").Int(); got != 0 {
+		t.Fatalf("turn 2 stream cache_write_tokens = %d, want 0", got)
+	}
+
+	// Turn 3: Shard jitter miss (cached_tokens=0) -> deduplicated by prompt_cache_key, cache_write_tokens = 0.
+	res3, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gpt-6-sol",
+		Payload: respPayload,
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAIResponse,
+		Headers:      codexHeaders,
+	})
+	if err != nil {
+		t.Fatalf("turn 3 Execute error: %v", err)
+	}
+	if got := ojson.GetBytesNoCopy(res3.Payload, "usage.input_tokens_details.cache_write_tokens").Int(); got != 0 {
+		t.Fatalf("turn 3 shard jitter cache_write_tokens = %d, want 0", got)
+	}
+
+	// Turn 4: /v1/chat/completions cold write -> usage.prompt_tokens_details.cache_write_tokens = 2048.
+	chatPayload := []byte(`{"model":"gpt-6-sol","prompt_cache_key":"codex-cli-siwc-chat-key","messages":[{"role":"user","content":"hello"}]}`)
+	res4, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "gpt-6-sol",
+		Payload: chatPayload,
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FormatOpenAI,
+		Headers:      codexHeaders,
+	})
+	if err != nil {
+		t.Fatalf("turn 4 chat Execute error: %v", err)
+	}
+	if got := ojson.GetBytesNoCopy(res4.Payload, "usage.prompt_tokens_details.cache_write_tokens").Int(); got != 2048 {
+		t.Fatalf("turn 4 chat cache_write_tokens = %d, want 2048 (payload=%s)", got, string(res4.Payload))
+	}
+
+	// Verify every upstream request from the Codex client used the SIWC token.
+	if len(seenAuthHeaders) != 4 {
+		t.Fatalf("upstream calls = %d, want 4", len(seenAuthHeaders))
+	}
+	for i, hdr := range seenAuthHeaders {
+		if hdr != "Bearer siwc-inner-token" {
+			t.Fatalf("call %d Authorization = %q, want Bearer siwc-inner-token", i+1, hdr)
+		}
+	}
+}
+
+func trimSSEDataPrefix(chunk []byte) []byte {
+	for _, line := range strings.Split(string(chunk), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "data:") {
+			return []byte(strings.TrimSpace(strings.TrimPrefix(trimmed, "data:")))
+		}
+	}
+	return chunk
+}

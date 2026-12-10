@@ -330,3 +330,32 @@ func TestIsCodexClientUserAgentRecognizesCodexACPAndBypassesSIWC(t *testing.T) {
 		})
 	}
 }
+
+func TestIsCodexUseSIWCForRequest_AllowCodexClientsAndBypass(t *testing.T) {
+	auth := &Auth{
+		ID:       "codex-siwc-allow-test.json",
+		Provider: "codex",
+		Metadata: map[string]any{
+			"access_token": "oauth-token",
+			"use_siwc":     true,
+			"siwc": map[string]any{
+				"access_token": "siwc-token",
+			},
+		},
+	}
+	codexHeaders := http.Header{"User-Agent": []string{"codex_cli_rs/0.1.0"}}
+
+	if IsCodexUseSIWCForRequest(context.Background(), auth, codexHeaders) {
+		t.Fatal("default context should bypass SIWC for Codex client")
+	}
+
+	allowCtx := WithCodexAllowSIWCForCodexClients(context.Background(), true)
+	if !IsCodexUseSIWCForRequest(allowCtx, auth, codexHeaders) {
+		t.Fatal("expected Codex client to use SIWC when allow flag is enabled")
+	}
+
+	bypassCtx := WithCodexSIWCBypass(allowCtx, true)
+	if IsCodexUseSIWCForRequest(bypassCtx, auth, codexHeaders) {
+		t.Fatal("expected explicit SIWC bypass (e.g. image endpoints) to override allow flag")
+	}
+}

@@ -1337,6 +1337,14 @@ oauth:
       # Identifier (agent_name_hint and User-Agent prefix) for Sign in with ChatGPT (SIWC) OAuth and API requests.
       signin-with-chatgpt-identifier: "CLIProxyAPI"
 
+      # Allow native Codex clients (e.g. codex_cli_rs, codex-tui, codex-desktop, codex-acp) to use SIWC
+      # when use_siwc is enabled on the credential. OpenAI image endpoints still bypass SIWC.
+      allow-siwc-for-codex-clients: false
+
+      # Estimate usage.input_tokens_details.cache_write_tokens per prompt_cache_key on SIWC Responses
+      # when upstream reports 0 (30m TTL, 1024-token threshold, 128-token block alignment).
+      estimate-siwc-cache-write-tokens: false
+
       # Default headers for Codex OAuth model requests.
       # These are used only for file-backed/OAuth Codex requests when the client
       # does not send the header. `user-agent` applies to HTTP and websocket requests;

@@ -1181,6 +1181,11 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 				terminalDeliveryPending = true
 				metadataMu.Unlock()
 				payload = normalizeCodexWebsocketCompletion(payload)
+				duplexAuthID := ""
+				if auth != nil {
+					duplexAuthID = auth.ID
+				}
+				payload = helps.ApplySIWCCacheWriteEstimate(payload, current.useSIWC, e.cfg, duplexAuthID, current.upstreamModel, current.clientBody)
 				if !current.preserveNativeOutput {
 					payload = patchCodexCompletedOutput(payload, outputItems, outputFallback)
 				}
