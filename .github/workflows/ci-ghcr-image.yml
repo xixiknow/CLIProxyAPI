@@ -42,6 +42,7 @@ jobs:
         run: |
           go test ./internal/runtime/executor/helps ./sdk/cliproxy/auth ./internal/config
           go test -run "SIWC|CodexClient" ./internal/runtime/executor
+          go test -run "TestInjectManagementSIWCControls|TestServeManagementControlPanelIncludesSIWCToggles" ./internal/api
 
       - name: Refresh models catalog
         run: bash .github/scripts/refresh-model-catalogs.sh

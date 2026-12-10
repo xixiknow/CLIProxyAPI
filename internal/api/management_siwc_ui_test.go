@@ -1,0 +1,57 @@
+package api
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func TestInjectManagementSIWCControls(t *testing.T) {
+	html := []byte("<!doctype html><html><body><div id=\"app\"></div></body></html>")
+	got := string(injectManagementSIWCControls(html))
+
+	if !strings.Contains(got, managementSIWCUIScriptMarker) {
+		t.Fatal("injected HTML missing SIWC script marker")
+	}
+	if !strings.Contains(got, "allow-siwc-for-codex-clients") || !strings.Contains(got, "estimate-siwc-cache-write-tokens") {
+		t.Fatal("injected HTML missing SIWC config field names")
+	}
+	scriptIdx := strings.Index(got, managementSIWCUIScriptMarker)
+	bodyCloseIdx := strings.LastIndex(got, "</body>")
+	if scriptIdx < 0 || bodyCloseIdx < 0 || scriptIdx > bodyCloseIdx {
+		t.Fatalf("expected SIWC script before </body>, scriptIdx=%d bodyCloseIdx=%d", scriptIdx, bodyCloseIdx)
+	}
+
+	// Idempotent: second call must not duplicate the script.
+	second := string(injectManagementSIWCControls([]byte(got)))
+	if strings.Count(second, managementSIWCUIScriptMarker) != 1 {
+		t.Fatalf("expected exactly 1 injected script, got %d", strings.Count(second, managementSIWCUIScriptMarker))
+	}
+}
+
+func TestServeManagementControlPanelIncludesSIWCToggles(t *testing.T) {
+	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
+	staticDir := t.TempDir()
+	t.Setenv("MANAGEMENT_STATIC_PATH", staticDir)
+	if err := os.WriteFile(filepath.Join(staticDir, "management.html"), []byte("<html><body><div>management app</div></body></html>"), 0o600); err != nil {
+		t.Fatalf("failed to write management asset: %v", err)
+	}
+
+	server := newTestServerWithOptions(t)
+	req := httptest.NewRequest(http.MethodGet, "/management.html", nil)
+	rr := httptest.NewRecorder()
+	server.engine.ServeHTTP(rr, req)
+
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
+	}
+	body := rr.Body.String()
+	for _, want := range []string{"management app", managementSIWCUIScriptMarker, "allow-siwc-for-codex-clients", "estimate-siwc-cache-write-tokens"} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("management.html missing %q", want)
+		}
+	}
+}
