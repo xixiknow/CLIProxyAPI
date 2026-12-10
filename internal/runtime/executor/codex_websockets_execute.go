@@ -32,7 +32,7 @@ func (e *CodexWebsocketsExecutor) Execute(ctx context.Context, auth *cliproxyaut
 	if errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
+	if e.shouldCompactResponsesTriggerForRequest(ctx, auth, isCompat, req, opts) {
 		return e.CodexExecutor.executeCodexResponsesCompaction(ctx, auth, req, opts)
 	}
 	if errPrev := rejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {

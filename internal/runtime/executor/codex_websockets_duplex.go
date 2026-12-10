@@ -456,7 +456,7 @@ func (e *CodexWebsocketsExecutor) streamCodexDuplex(
 			nextOpts.OriginalRequest = payload
 			nextOpts.Headers = turnHeaders
 			turnBaseModel := thinking.ParseSuffix(nextReq.Model).ModelName
-			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactCompatResponsesTrigger(turnIsCompat, nextReq, nextOpts) {
+			if turnIsCompat := e.resolveCodexModelIsCompat(auth, nextReq, turnBaseModel); e.shouldCompactResponsesTriggerForRequest(streamCtx, auth, turnIsCompat, nextReq, nextOpts) {
 				if _, errExpand := e.expandCodexResponsesCompaction(streamCtx, auth, &nextReq, &nextOpts, turnBaseModel); errExpand != nil {
 					expandStatus := http.StatusBadRequest
 					var statusHolder interface{ StatusCode() int }

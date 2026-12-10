@@ -37,7 +37,7 @@ func (e *CodexExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.Au
 	if errExpand != nil {
 		return nil, compactionExpandError(errExpand)
 	}
-	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
+	if e.shouldCompactResponsesTriggerForRequest(ctx, auth, isCompat, req, opts) {
 		return e.executeCodexResponsesCompactionStream(ctx, auth, req, opts)
 	}
 	if errPrev := rejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {

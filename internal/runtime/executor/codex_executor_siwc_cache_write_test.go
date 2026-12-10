@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,8 +21,11 @@ import (
 func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.T) {
 	var callNum atomic.Int32
 	var seenAuthHeaders []string
+	var seenBodies []string
 
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, _ := io.ReadAll(r.Body)
+		seenBodies = append(seenBodies, string(rawBody))
 		seenAuthHeaders = append(seenAuthHeaders, r.Header.Get("Authorization"))
 		turn := callNum.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
@@ -30,16 +34,16 @@ func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.
 		var inputTokens, cachedTokens int64
 		switch turn {
 		case 1:
-			// Cold write on /v1/responses
+			// Cold write on /v1/responses -> write = 3335 - 3 = 3332
 			inputTokens, cachedTokens = 3335, 0
 		case 2:
-			// Warm hit on /v1/responses
-			inputTokens, cachedTokens = 3335, 3200
+			// Warm hit with growth on /v1/responses -> reconciled cached = 3332, write = 4000 - 3332 - 3 = 665
+			inputTokens, cachedTokens = 4000, 3200
 		case 3:
-			// Shard jitter miss on /v1/responses (must not re-estimate write)
-			inputTokens, cachedTokens = 3335, 0
+			// Option B shard jitter miss (real cached=0) -> reconciled cached = 3997, write = 4500 - 3997 - 3 = 500
+			inputTokens, cachedTokens = 4500, 0
 		case 4:
-			// Cold write on /v1/chat/completions
+			// Cold write on /v1/chat/completions -> write = 2100 - 3 = 2097
 			inputTokens, cachedTokens = 2100, 0
 		default:
 			inputTokens, cachedTokens = 2100, 2048
@@ -87,9 +91,10 @@ func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.
 		"User-Agent": []string{"codex_cli_rs/0.1.0"},
 	}
 
-	respPayload := []byte(`{"model":"gpt-6-sol","prompt_cache_key":"codex-cli-siwc-resp-key","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
+	// Include unsupported SIWC tools & history items to verify compatibility conversion end-to-end.
+	respPayload := []byte(`{"model":"gpt-6-sol","prompt_cache_key":"codex-cli-siwc-resp-key","tools":[{"type":"tool_search"},{"type":"function","name":"shell","defer_loading":true,"parameters":{"type":"object"}}],"input":[{"type":"tool_search_call","call_id":"ts_1","arguments":{"query":"x"}},{"type":"image_generation_call","id":"ig_1","status":"completed","revised_prompt":"cat","result":"RAWBASE64"},{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}]}`)
 
-	// Turn 1: Codex client uses SIWC and gets estimated cache_write_tokens = 3328.
+	// Turn 1: Codex client uses SIWC, unsupported items are sanitized, and cache_write_tokens = 3332.
 	res1, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gpt-6-sol",
 		Payload: respPayload,
@@ -100,11 +105,14 @@ func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.
 	if err != nil {
 		t.Fatalf("turn 1 Execute error: %v", err)
 	}
-	if got := ojson.GetBytesNoCopy(res1.Payload, "usage.input_tokens_details.cache_write_tokens").Int(); got != 3328 {
-		t.Fatalf("turn 1 responses cache_write_tokens = %d, want 3328 (payload=%s)", got, string(res1.Payload))
+	if got := ojson.GetBytesNoCopy(res1.Payload, "usage.input_tokens_details.cache_write_tokens").Int(); got != 3332 {
+		t.Fatalf("turn 1 responses cache_write_tokens = %d, want 3332 (payload=%s)", got, string(res1.Payload))
+	}
+	if strings.Contains(seenBodies[0], `"tool_search"`) || strings.Contains(seenBodies[0], `"tool_search_call"`) || strings.Contains(seenBodies[0], `"image_generation_call"`) || strings.Contains(seenBodies[0], `"defer_loading"`) {
+		t.Fatalf("turn 1 upstream body still contains unsupported SIWC items: %s", seenBodies[0])
 	}
 
-	// Turn 2 (stream): Warm hit -> cache_write_tokens = 0.
+	// Turn 2 (stream): Reconciled cached_tokens = 3332, cache_write_tokens = 665.
 	streamRes2, err := exec.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gpt-6-sol",
 		Payload: respPayload,
@@ -128,11 +136,15 @@ func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.
 	if len(turn2Completed) == 0 {
 		t.Fatal("turn 2 did not emit response.completed chunk")
 	}
-	if got := ojson.GetBytesNoCopy(trimSSEDataPrefix(turn2Completed), "response.usage.input_tokens_details.cache_write_tokens").Int(); got != 0 {
-		t.Fatalf("turn 2 stream cache_write_tokens = %d, want 0", got)
+	turn2JSON := trimSSEDataPrefix(turn2Completed)
+	if got := ojson.GetBytesNoCopy(turn2JSON, "response.usage.input_tokens_details.cached_tokens").Int(); got != 3332 {
+		t.Fatalf("turn 2 stream cached_tokens = %d, want 3332", got)
+	}
+	if got := ojson.GetBytesNoCopy(turn2JSON, "response.usage.input_tokens_details.cache_write_tokens").Int(); got != 665 {
+		t.Fatalf("turn 2 stream cache_write_tokens = %d, want 665", got)
 	}
 
-	// Turn 3: Shard jitter miss (cached_tokens=0) -> deduplicated by prompt_cache_key, cache_write_tokens = 0.
+	// Turn 3: Option B shard jitter miss (real cached_tokens=0) -> reconciled cached = 3997, write = 500.
 	res3, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gpt-6-sol",
 		Payload: respPayload,
@@ -143,11 +155,14 @@ func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.
 	if err != nil {
 		t.Fatalf("turn 3 Execute error: %v", err)
 	}
-	if got := ojson.GetBytesNoCopy(res3.Payload, "usage.input_tokens_details.cache_write_tokens").Int(); got != 0 {
-		t.Fatalf("turn 3 shard jitter cache_write_tokens = %d, want 0", got)
+	if got := ojson.GetBytesNoCopy(res3.Payload, "usage.input_tokens_details.cached_tokens").Int(); got != 3997 {
+		t.Fatalf("turn 3 shard jitter cached_tokens = %d, want 3997", got)
+	}
+	if got := ojson.GetBytesNoCopy(res3.Payload, "usage.input_tokens_details.cache_write_tokens").Int(); got != 500 {
+		t.Fatalf("turn 3 shard jitter cache_write_tokens = %d, want 500", got)
 	}
 
-	// Turn 4: /v1/chat/completions cold write -> usage.prompt_tokens_details.cache_write_tokens = 2048.
+	// Turn 4: /v1/chat/completions cold write -> usage.prompt_tokens_details.cache_write_tokens = 2097.
 	chatPayload := []byte(`{"model":"gpt-6-sol","prompt_cache_key":"codex-cli-siwc-chat-key","messages":[{"role":"user","content":"hello"}]}`)
 	res4, err := exec.Execute(context.Background(), auth, cliproxyexecutor.Request{
 		Model:   "gpt-6-sol",
@@ -159,8 +174,8 @@ func TestCodexExecutor_AllowSIWCForCodexClientsAndEstimateCacheWrite(t *testing.
 	if err != nil {
 		t.Fatalf("turn 4 chat Execute error: %v", err)
 	}
-	if got := ojson.GetBytesNoCopy(res4.Payload, "usage.prompt_tokens_details.cache_write_tokens").Int(); got != 2048 {
-		t.Fatalf("turn 4 chat cache_write_tokens = %d, want 2048 (payload=%s)", got, string(res4.Payload))
+	if got := ojson.GetBytesNoCopy(res4.Payload, "usage.prompt_tokens_details.cache_write_tokens").Int(); got != 2097 {
+		t.Fatalf("turn 4 chat cache_write_tokens = %d, want 2097 (payload=%s)", got, string(res4.Payload))
 	}
 
 	// Verify every upstream request from the Codex client used the SIWC token.

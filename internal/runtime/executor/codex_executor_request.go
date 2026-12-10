@@ -508,6 +508,7 @@ func stripCodexSIWCUnsupportedFieldsDoc(doc *ojson.Doc, hasExplicitInstructions 
 	// layer has already resolved it into the top-level effort, so only the
 	// unsupported items are removed in that case.
 	thinking.CollapseConfigurationUpdatesDoc(doc, len(opts) > 0 && opts[0].KeepTopLevelEffort)
+	helps.SanitizeCodexSIWCPayloadDoc(doc)
 	_ = doc.Delete("prompt_cache_retention")
 	_ = doc.Delete("prompt_cache_options")
 	_ = doc.Delete("max_completion_tokens")

@@ -39,7 +39,7 @@ func (e *CodexWebsocketsExecutor) ExecuteStream(ctx context.Context, auth *clipr
 	if errExpand != nil {
 		return nil, compactionExpandError(errExpand)
 	}
-	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
+	if e.shouldCompactResponsesTriggerForRequest(ctx, auth, isCompat, req, opts) {
 		executionSessionID := executionSessionIDFromOptions(opts)
 		var sess *codexWebsocketSession
 		if executionSessionID != "" {

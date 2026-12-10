@@ -115,6 +115,13 @@ func (e *CodexExecutor) shouldCompactCompatResponsesTrigger(isCompat bool, req c
 	return isCompat && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" && helps.HasResponsesCompactionTriggerRequest(req, opts)
 }
 
+func (e *CodexExecutor) shouldCompactResponsesTriggerForRequest(ctx context.Context, auth *cliproxyauth.Auth, isCompat bool, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) bool {
+	if e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
+		return true
+	}
+	return codexUseSIWCForRequest(ctx, auth, opts.Headers) && opts.SourceFormat == sdktranslator.FormatOpenAIResponse && opts.Alt != "responses/compact" && helps.HasResponsesCompactionTriggerRequest(req, opts)
+}
+
 func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, req cliproxyexecutor.Request, opts cliproxyexecutor.Options) (resp cliproxyexecutor.Response, err error) {
 	ctx = helps.EnsureSessionContext(ctx, opts, req.Payload)
 	ctx = helps.WithCodexCommentaryPolicy(ctx, e.cfg)
@@ -133,7 +140,7 @@ func (e *CodexExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, re
 	if errExpand != nil {
 		return resp, compactionExpandError(errExpand)
 	}
-	if !codexCompactionSummaryFromContext(ctx) && e.shouldCompactCompatResponsesTrigger(isCompat, req, opts) {
+	if !codexCompactionSummaryFromContext(ctx) && e.shouldCompactResponsesTriggerForRequest(ctx, auth, isCompat, req, opts) {
 		return e.executeCodexResponsesCompaction(ctx, auth, req, opts)
 	}
 	if errPrev := rejectSyntheticCompactionPreviousResponseID(ctx, req.Payload); errPrev != nil {

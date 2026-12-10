@@ -10,19 +10,23 @@ import (
 )
 
 const (
-	codexSIWCCacheWriteMinTokens   int64 = 1024
-	codexSIWCCacheWriteBlockTokens int64 = 128
-	codexSIWCCacheWriteDefaultTTL        = 30 * time.Minute
-	codexSIWCCacheWriteMaxEntries        = 4096
+	codexSIWCCacheWriteMinTokens      int64 = 1024
+	codexSIWCCacheWriteTailTokens     int64 = 3
+	codexSIWCCacheWriteMinDropMargin  int64 = 512
+	codexSIWCCacheWriteDropSlackExtra int64 = 256
+	codexSIWCCacheWriteDefaultTTL           = 30 * time.Minute
+	codexSIWCCacheWriteMaxEntries           = 4096
 )
 
 type codexSIWCCacheWriteEntry struct {
-	maxAligned int64
-	lastSeen   time.Time
+	cachedTotal int64
+	lastOutput  int64
+	lastSeen    time.Time
 }
 
-// CodexSIWCCacheWriteTracker estimates prompt cache write tokens per prompt_cache_key
-// for SIWC Responses where OpenAI does not populate cache_write_tokens.
+// CodexSIWCCacheWriteTracker estimates prompt cache write tokens and reconciles
+// session-level cached_tokens continuity per prompt_cache_key for SIWC Responses
+// where OpenAI does not populate cache_write_tokens.
 type CodexSIWCCacheWriteTracker struct {
 	mu         sync.Mutex
 	ttl        time.Duration
@@ -56,8 +60,9 @@ var defaultCodexSIWCCacheWriteTracker = NewCodexSIWCCacheWriteTracker(
 	time.Now,
 )
 
-// ApplySIWCCacheWriteEstimate enriches a Codex Responses terminal payload with an estimated
-// cache_write_tokens value when SIWC cache-write estimation is enabled and upstream reported 0.
+// ApplySIWCCacheWriteEstimate enriches a Codex Responses terminal payload with estimated
+// cache_write_tokens (and reconciled cached_tokens) when SIWC cache-write estimation is
+// enabled and upstream reported 0 cache_write_tokens.
 func ApplySIWCCacheWriteEstimate(payload []byte, useSIWC bool, cfg *config.Config, authID, model string, requestBody []byte) []byte {
 	if !useSIWC || cfg == nil || !cfg.Codex.EstimateSIWCCacheWriteTokens || len(payload) == 0 {
 		return payload
@@ -65,7 +70,8 @@ func ApplySIWCCacheWriteEstimate(payload []byte, useSIWC bool, cfg *config.Confi
 	return defaultCodexSIWCCacheWriteTracker.Apply(payload, authID, model, requestBody)
 }
 
-// Apply computes and writes estimated cache_write_tokens onto a Codex Responses payload using ojson.Doc.
+// Apply computes and writes reconciled cached_tokens and estimated cache_write_tokens onto
+// a Codex Responses payload using ojson.Doc, preserving input_tokens and output_tokens exactly.
 func (t *CodexSIWCCacheWriteTracker) Apply(payload []byte, authID, model string, requestBody []byte) []byte {
 	if t == nil || len(payload) == 0 {
 		return payload
@@ -95,9 +101,13 @@ func (t *CodexSIWCCacheWriteTracker) Apply(payload []byte, authID, model string,
 		return payload
 	}
 
-	cachedTokens := ojson.GetBytesNoCopy(payload, usagePath+".input_tokens_details.cached_tokens").Int()
-	if cachedTokens < 0 || cachedTokens > inputTokens {
+	realCached := ojson.GetBytesNoCopy(payload, usagePath+".input_tokens_details.cached_tokens").Int()
+	if realCached < 0 || realCached > inputTokens {
 		return payload
+	}
+	outputTokens := ojson.GetBytesNoCopy(payload, usagePath+".output_tokens").Int()
+	if outputTokens < 0 {
+		outputTokens = 0
 	}
 
 	promptCacheKey := extractCodexPromptCacheKey(payload, requestBody)
@@ -108,13 +118,24 @@ func (t *CodexSIWCCacheWriteTracker) Apply(payload []byte, authID, model string,
 		}
 	}
 
-	estimated := t.Estimate(authID, model, promptCacheKey, inputTokens, cachedTokens)
-	if estimated <= 0 {
+	reportedCached, reportedWrite := t.EstimateUsage(authID, model, promptCacheKey, inputTokens, realCached, outputTokens)
+	if reportedCached == realCached && reportedWrite <= 0 {
 		return payload
 	}
 
 	doc := ojson.NewDoc(payload)
-	if errSet := doc.Set(usagePath+".input_tokens_details.cache_write_tokens", estimated); errSet != nil {
+	changed := false
+	if reportedCached != realCached {
+		if errSet := doc.Set(usagePath+".input_tokens_details.cached_tokens", reportedCached); errSet == nil {
+			changed = true
+		}
+	}
+	if reportedWrite > 0 {
+		if errSet := doc.Set(usagePath+".input_tokens_details.cache_write_tokens", reportedWrite); errSet == nil {
+			changed = true
+		}
+	}
+	if !changed {
 		return payload
 	}
 	return doc.Bytes()
@@ -122,23 +143,28 @@ func (t *CodexSIWCCacheWriteTracker) Apply(payload []byte, authID, model string,
 
 // Estimate returns the estimated cache_write_tokens for a single turn and updates session state.
 func (t *CodexSIWCCacheWriteTracker) Estimate(authID, model, promptCacheKey string, inputTokens, cachedTokens int64) int64 {
-	if t == nil || inputTokens < codexSIWCCacheWriteMinTokens || cachedTokens < 0 || cachedTokens > inputTokens {
-		return 0
-	}
+	_, write := t.EstimateUsage(authID, model, promptCacheKey, inputTokens, cachedTokens, 0)
+	return write
+}
 
-	alignedTotal := (inputTokens / codexSIWCCacheWriteBlockTokens) * codexSIWCCacheWriteBlockTokens
-	uncached := inputTokens - cachedTokens
+// EstimateUsage returns the reconciled (cached_tokens, cache_write_tokens) pair for a single
+// turn using strict session continuity (cached_N == cached_{N-1} + write_{N-1}, uncached = 3)
+// and updates session state.
+func (t *CodexSIWCCacheWriteTracker) EstimateUsage(authID, model, promptCacheKey string, inputTokens, realCached, outputTokens int64) (int64, int64) {
+	if t == nil || inputTokens < codexSIWCCacheWriteMinTokens || realCached < 0 || realCached > inputTokens {
+		return realCached, 0
+	}
+	if outputTokens < 0 {
+		outputTokens = 0
+	}
 
 	promptCacheKey = strings.TrimSpace(promptCacheKey)
 	if promptCacheKey == "" {
-		estimated := alignedTotal - cachedTokens
-		if estimated <= 0 {
-			return 0
+		write := inputTokens - realCached - codexSIWCCacheWriteTailTokens
+		if write < 0 {
+			write = 0
 		}
-		if estimated > uncached {
-			estimated = (uncached / codexSIWCCacheWriteBlockTokens) * codexSIWCCacheWriteBlockTokens
-		}
-		return estimated
+		return realCached, write
 	}
 
 	sessionKey := strings.TrimSpace(authID) + "\x00" + strings.TrimSpace(model) + "\x00" + promptCacheKey
@@ -147,45 +173,72 @@ func (t *CodexSIWCCacheWriteTracker) Estimate(authID, model, promptCacheKey stri
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	var prevAligned int64
+	var hasPrev bool
+	var prevTotal, prevOutput int64
 	if entry, ok := t.entries[sessionKey]; ok {
 		if now.Sub(entry.lastSeen) <= t.ttl {
-			prevAligned = entry.maxAligned
+			hasPrev = true
+			prevTotal = entry.cachedTotal
+			prevOutput = entry.lastOutput
 		} else {
 			delete(t.entries, sessionKey)
 		}
 	}
 
-	baseline := prevAligned
-	if cachedTokens > baseline {
-		baseline = cachedTokens
+	var reportedCached, reportedWrite int64
+	if !hasPrev || prevTotal <= 0 {
+		reportedCached = realCached
+		reportedWrite = inputTokens - reportedCached - codexSIWCCacheWriteTailTokens
+	} else {
+		dropTolerance := prevOutput + codexSIWCCacheWriteDropSlackExtra
+		if dropTolerance < codexSIWCCacheWriteMinDropMargin {
+			dropTolerance = codexSIWCCacheWriteMinDropMargin
+		}
+		if realCached > 0 && realCached+dropTolerance < prevTotal {
+			// Real partial cache invalidation: keep the actual partial hit and write the remainder.
+			reportedCached = realCached
+			reportedWrite = inputTokens - reportedCached - codexSIWCCacheWriteTailTokens
+		} else if inputTokens >= prevTotal+codexSIWCCacheWriteTailTokens {
+			// Normal continuation or shard-jitter recovery (Option B): keep strict continuity.
+			reportedCached = prevTotal
+			reportedWrite = inputTokens - prevTotal - codexSIWCCacheWriteTailTokens
+		} else if inputTokens >= prevTotal {
+			// Exact or near-exact repeat without growth past the 3-token tail.
+			reportedCached = prevTotal
+			reportedWrite = 0
+		} else {
+			// Prompt shrank below previous cached total (history edited or reset).
+			reportedCached = realCached
+			if reportedCached > inputTokens {
+				reportedCached = inputTokens
+			}
+			reportedWrite = inputTokens - reportedCached - codexSIWCCacheWriteTailTokens
+		}
 	}
 
-	estimated := alignedTotal - baseline
-	if estimated < 0 {
-		estimated = 0
+	if reportedCached < 0 {
+		reportedCached = 0
 	}
-	if estimated > uncached {
-		estimated = (uncached / codexSIWCCacheWriteBlockTokens) * codexSIWCCacheWriteBlockTokens
+	if reportedCached > inputTokens {
+		reportedCached = inputTokens
 	}
-
-	newMaxAligned := prevAligned
-	if alignedTotal > newMaxAligned {
-		newMaxAligned = alignedTotal
+	if reportedWrite < 0 {
+		reportedWrite = 0
 	}
-	if cachedTokens > newMaxAligned {
-		newMaxAligned = cachedTokens
+	if reportedCached+reportedWrite > inputTokens {
+		reportedWrite = inputTokens - reportedCached
 	}
 
 	if _, exists := t.entries[sessionKey]; !exists && len(t.entries) >= t.maxEntries {
 		t.evictLocked(now)
 	}
 	t.entries[sessionKey] = codexSIWCCacheWriteEntry{
-		maxAligned: newMaxAligned,
-		lastSeen:   now,
+		cachedTotal: reportedCached + reportedWrite,
+		lastOutput:  outputTokens,
+		lastSeen:    now,
 	}
 
-	return estimated
+	return reportedCached, reportedWrite
 }
 
 func (t *CodexSIWCCacheWriteTracker) evictLocked(now time.Time) {
