@@ -10,7 +10,7 @@ import (
 )
 
 func TestInjectManagementSIWCControls(t *testing.T) {
-	html := []byte("<!doctype html><html><body><div id=\"app\"></div></body></html>")
+	html := []byte(`<!doctype html><html><head><script>var s="</head>";</script></head><body><div id="app"></div></body></html>`)
 	got := string(injectManagementSIWCControls(html))
 
 	if !strings.Contains(got, managementSIWCUIScriptMarker) {
@@ -19,10 +19,11 @@ func TestInjectManagementSIWCControls(t *testing.T) {
 	if !strings.Contains(got, "allow-siwc-for-codex-clients") || !strings.Contains(got, "estimate-siwc-cache-write-tokens") {
 		t.Fatal("injected HTML missing SIWC config field names")
 	}
+	headOpenIdx := strings.Index(got, "<head>")
 	scriptIdx := strings.Index(got, managementSIWCUIScriptMarker)
-	bodyCloseIdx := strings.LastIndex(got, "</body>")
-	if scriptIdx < 0 || bodyCloseIdx < 0 || scriptIdx > bodyCloseIdx {
-		t.Fatalf("expected SIWC script before </body>, scriptIdx=%d bodyCloseIdx=%d", scriptIdx, bodyCloseIdx)
+	appScriptIdx := strings.Index(got, `var s="</head>";`)
+	if headOpenIdx < 0 || scriptIdx < 0 || appScriptIdx < 0 || !(headOpenIdx < scriptIdx && scriptIdx < appScriptIdx) {
+		t.Fatalf("expected SIWC script right after <head> and before bundle script, head=%d siwc=%d app=%d", headOpenIdx, scriptIdx, appScriptIdx)
 	}
 
 	// Idempotent: second call must not duplicate the script.

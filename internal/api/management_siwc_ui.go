@@ -393,27 +393,34 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
 </script>`
 
 // injectManagementSIWCControls injects the Codex SIWC toggle widget into management.html
-// before </head> (falling back to </body> or appending) so XHR/fetch hooks install before app scripts run.
+// right after <head> (falling back to before the final </body> or appending) so XHR/fetch hooks
+// install before app scripts run and cannot match literal "</head>" strings inside JS/CSS bundles.
 func injectManagementSIWCControls(html []byte) []byte {
 	if len(html) == 0 || bytes.Contains(html, []byte(managementSIWCUIScriptMarker)) {
 		return html
 	}
 	lower := strings.ToLower(string(html))
-	idx := strings.Index(lower, "</head>")
-	if idx < 0 {
-		idx = strings.LastIndex(lower, "</body>")
-	}
-	if idx < 0 {
-		out := make([]byte, 0, len(html)+len(managementSIWCUIScript)+1)
-		out = append(out, html...)
+	if headIdx := strings.Index(lower, "<head>"); headIdx >= 0 {
+		insertAt := headIdx + len("<head>")
+		out := make([]byte, 0, len(html)+len(managementSIWCUIScript)+2)
+		out = append(out, html[:insertAt]...)
 		out = append(out, '\n')
 		out = append(out, managementSIWCUIScript...)
+		out = append(out, '\n')
+		out = append(out, html[insertAt:]...)
+		return out
+	}
+	if bodyIdx := strings.LastIndex(lower, "</body>"); bodyIdx >= 0 {
+		out := make([]byte, 0, len(html)+len(managementSIWCUIScript)+1)
+		out = append(out, html[:bodyIdx]...)
+		out = append(out, managementSIWCUIScript...)
+		out = append(out, '\n')
+		out = append(out, html[bodyIdx:]...)
 		return out
 	}
 	out := make([]byte, 0, len(html)+len(managementSIWCUIScript)+1)
-	out = append(out, html[:idx]...)
-	out = append(out, managementSIWCUIScript...)
+	out = append(out, html...)
 	out = append(out, '\n')
-	out = append(out, html[idx:]...)
+	out = append(out, managementSIWCUIScript...)
 	return out
 }
