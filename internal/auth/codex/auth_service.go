@@ -1120,18 +1120,20 @@ func (s *AuthServiceSIWCExchangeSession) Exchange(
 // VerifyCodexIDToken verifies an OpenAI OIDC ID token's signature via OIDC Discovery + JWKS,
 // then checks standard claims (iss, aud, sub, exp, iat), email, and chatgpt_account_id.
 func VerifyCodexIDToken(ctx context.Context, httpClient *http.Client, idToken, expectedEmail, expectedAccountID string) (*VerifiedCodexIdentity, error) {
-	return verifyCodexIDTokenWithIssuer(ctx, httpClient, OpenAIAuthIssuer, ClientID, "", idToken, expectedEmail, expectedAccountID, time.Now())
+	return verifyCodexIDTokenWithIssuer(ctx, httpClient, OpenAIAuthIssuer, ClientID, "", true, idToken, expectedEmail, expectedAccountID, time.Now())
 }
 
 // VerifyCodexSIWCIDToken verifies a SIWC OpenAI OIDC ID token using the dynamic issued client_id as audience and verifying nonce.
+// OpenAI SIWC ID tokens do not include chatgpt_account_id in the https://api.openai.com/auth claim (only per_user_salt),
+// so chatgpt_account_id is checked only when present; workspace binding is enforced via expected_account_id on /v2/siwc.
 func VerifyCodexSIWCIDToken(ctx context.Context, httpClient *http.Client, idToken, issuedClientID, expectedNonce, expectedEmail, expectedAccountID string) (*VerifiedCodexIdentity, error) {
 	if !authServiceSIWCClientIDRe.MatchString(strings.TrimSpace(issuedClientID)) {
 		return nil, &AuthServiceError{Code: "token_verification_failed", StatusCode: http.StatusBadGateway, Message: "invalid SIWC audience client_id"}
 	}
-	return verifyCodexIDTokenWithIssuer(ctx, httpClient, OpenAIAuthIssuer, strings.TrimSpace(issuedClientID), strings.TrimSpace(expectedNonce), idToken, expectedEmail, expectedAccountID, time.Now())
+	return verifyCodexIDTokenWithIssuer(ctx, httpClient, OpenAIAuthIssuer, strings.TrimSpace(issuedClientID), strings.TrimSpace(expectedNonce), false, idToken, expectedEmail, expectedAccountID, time.Now())
 }
 
-func verifyCodexIDTokenWithIssuer(ctx context.Context, httpClient *http.Client, issuer, audience, expectedNonce, idToken, expectedEmail, expectedAccountID string, now time.Time) (*VerifiedCodexIdentity, error) {
+func verifyCodexIDTokenWithIssuer(ctx context.Context, httpClient *http.Client, issuer, audience, expectedNonce string, requireAccountID bool, idToken, expectedEmail, expectedAccountID string, now time.Time) (*VerifiedCodexIdentity, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1234,9 +1236,11 @@ func verifyCodexIDTokenWithIssuer(ctx context.Context, httpClient *http.Client, 
 		return nil, &AuthServiceError{Code: "identity_mismatch", Message: "verified ID token email does not match requested email"}
 	}
 	if strings.TrimSpace(actualAccountID) == "" {
-		return nil, &AuthServiceError{Code: "identity_mismatch", Message: "verified ID token missing chatgpt_account_id"}
-	}
-	if strings.TrimSpace(expectedAccountID) != "" && actualAccountID != strings.TrimSpace(expectedAccountID) {
+		if requireAccountID {
+			return nil, &AuthServiceError{Code: "identity_mismatch", Message: "verified ID token missing chatgpt_account_id"}
+		}
+		actualAccountID = strings.TrimSpace(expectedAccountID)
+	} else if strings.TrimSpace(expectedAccountID) != "" && actualAccountID != strings.TrimSpace(expectedAccountID) {
 		return nil, &AuthServiceError{Code: "identity_mismatch", Message: "verified ID token account_id does not match expected workspace"}
 	}
 	if strings.TrimSpace(planType) == "" {

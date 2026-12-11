@@ -2108,13 +2108,15 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         var st = document.createElement('span');
         var cls = 'cpa-cas-batch-status';
         var txt = '';
+        var tip = '';
         if (it.status === 'ok') {
-          cls += ' ok';
+          cls += it.siwcError ? ' err' : ' ok';
           var suffix = [];
           if (it.planType) suffix.push(it.planType);
           if (it.siwcBound) suffix.push('SIWC');
-          else if (it.siwcError) suffix.push('SIWC失败');
+          else if (it.siwcError) suffix.push('SIWC失败: ' + it.siwcError);
           txt = '已导入' + (suffix.length ? ' (' + suffix.join(' · ') + ')' : '');
+          tip = it.siwcError ? ('Codex 已导入，SIWC 绑定失败: ' + it.siwcError) : txt;
         } else if (it.status === 'running') {
           cls += ' run';
           txt = STAGE_LABELS[it.stage] || it.stage || '进行中';
@@ -2128,7 +2130,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
           txt = it.error || '失败';
         }
         st.className = cls;
-        st.title = txt;
+        st.title = tip || txt;
         st.textContent = txt;
 
         row.appendChild(em);

@@ -429,7 +429,7 @@ func TestVerifyCodexIDTokenRSAAndECDSA(t *testing.T) {
 	} {
 		t.Run(tc.alg, func(t *testing.T) {
 			tok := signToken(tc.alg, tc.kid, validClaims)
-			ident, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, ClientID, "", tok, "alice@example.com", "acct_123", now)
+			ident, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, ClientID, "", true, tok, "alice@example.com", "acct_123", now)
 			if errVerify != nil {
 				t.Fatalf("verify failed: %v", errVerify)
 			}
@@ -441,7 +441,7 @@ func TestVerifyCodexIDTokenRSAAndECDSA(t *testing.T) {
 
 	t.Run("identity mismatch on account_id", func(t *testing.T) {
 		tok := signToken("RS256", "rsa-1", validClaims)
-		_, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, ClientID, "", tok, "alice@example.com", "acct_other", now)
+		_, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, ClientID, "", true, tok, "alice@example.com", "acct_other", now)
 		authErr, ok := errVerify.(*AuthServiceError)
 		if !ok || authErr.Code != "identity_mismatch" {
 			t.Fatalf("expected identity_mismatch, got %#v", errVerify)
@@ -452,14 +452,14 @@ func TestVerifyCodexIDTokenRSAAndECDSA(t *testing.T) {
 		tok := signToken("RS256", "rsa-1", validClaims)
 		parts := strings.Split(tok, ".")
 		parts[2] = base64.RawURLEncoding.EncodeToString(make([]byte, 256))
-		_, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, ClientID, "", strings.Join(parts, "."), "alice@example.com", "acct_123", now)
+		_, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, ClientID, "", true, strings.Join(parts, "."), "alice@example.com", "acct_123", now)
 		authErr, ok := errVerify.(*AuthServiceError)
 		if !ok || authErr.Code != "token_verification_failed" {
 			t.Fatalf("expected token_verification_failed, got %#v", errVerify)
 		}
 	})
 
-	t.Run("siwc custom audience and nonce verified", func(t *testing.T) {
+	t.Run("siwc custom audience and nonce verified without chatgpt_account_id", func(t *testing.T) {
 		siwcClaims := map[string]any{
 			"iss":   issuerURL,
 			"aud":   []string{"oaiapp_1234567890abcd"},
@@ -469,17 +469,21 @@ func TestVerifyCodexIDTokenRSAAndECDSA(t *testing.T) {
 			"iat":   now.Add(-time.Minute).Unix(),
 			"exp":   now.Add(time.Hour).Unix(),
 			"https://api.openai.com/auth": map[string]any{
-				"chatgpt_account_id": "acct_123",
-				"chatgpt_plan_type":  "team",
+				"per_user_salt": "lvAqjHmtGDJ",
 			},
 		}
 		tok := signToken("RS256", "rsa-1", siwcClaims)
-		ident, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, "oaiapp_1234567890abcd", "siwc-nonce-value-12345678", tok, "alice@example.com", "acct_123", now)
+		ident, errVerify := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, "oaiapp_1234567890abcd", "siwc-nonce-value-12345678", false, tok, "alice@example.com", "acct_123", now)
 		if errVerify != nil || ident.AccountID != "acct_123" {
-			t.Fatalf("expected SIWC token valid, got ident=%#v err=%v", ident, errVerify)
+			t.Fatalf("expected SIWC token valid without chatgpt_account_id, got ident=%#v err=%v", ident, errVerify)
+		}
+		// Codex OAuth (requireAccountID=true) must still reject missing chatgpt_account_id.
+		_, errCodexMissing := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, "oaiapp_1234567890abcd", "siwc-nonce-value-12345678", true, tok, "alice@example.com", "acct_123", now)
+		if authErr, ok := errCodexMissing.(*AuthServiceError); !ok || authErr.Code != "identity_mismatch" {
+			t.Fatalf("expected identity_mismatch when requireAccountID=true, got %#v", errCodexMissing)
 		}
 		// Nonce mismatch must return identity_mismatch.
-		_, errNonce := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, "oaiapp_1234567890abcd", "wrong-nonce-value-12345678", tok, "alice@example.com", "acct_123", now)
+		_, errNonce := verifyCodexIDTokenWithIssuer(context.Background(), oidcServer.Client(), issuerURL, "oaiapp_1234567890abcd", "wrong-nonce-value-12345678", false, tok, "alice@example.com", "acct_123", now)
 		authErr, ok := errNonce.(*AuthServiceError)
 		if !ok || authErr.Code != "identity_mismatch" {
 			t.Fatalf("expected identity_mismatch on nonce mismatch, got %#v", errNonce)
