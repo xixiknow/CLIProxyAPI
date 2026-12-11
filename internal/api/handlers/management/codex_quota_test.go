@@ -2,6 +2,7 @@ package management
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -45,12 +46,19 @@ func TestRefreshAndConsumeCodexQuotaV8(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
 	var consumed int
+	var lastRedeemRequestID string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if got := r.Header.Get("Authorization"); got != "Bearer codex-access-1" {
 			t.Errorf("Authorization = %q, want Bearer codex-access-1", got)
 		}
 		if got := r.Header.Get("Chatgpt-Account-Id"); got != "acct_42" {
 			t.Errorf("Chatgpt-Account-Id = %q, want acct_42", got)
+		}
+		if got := r.Header.Get("Originator"); got != "Codex Desktop" {
+			t.Errorf("Originator = %q, want Codex Desktop", got)
+		}
+		if got := r.Header.Get("Openai-Beta"); got != "codex-1" {
+			t.Errorf("Openai-Beta = %q, want codex-1", got)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
@@ -74,8 +82,22 @@ func TestRefreshAndConsumeCodexQuotaV8(t *testing.T) {
 				w.WriteHeader(http.StatusMethodNotAllowed)
 				return
 			}
+			rawBody, _ := io.ReadAll(r.Body)
+			var payload map[string]any
+			if err := json.Unmarshal(rawBody, &payload); err != nil {
+				t.Errorf("invalid consume JSON body: %v (%s)", err, string(rawBody))
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			rid, _ := payload["redeem_request_id"].(string)
+			if strings.TrimSpace(rid) == "" {
+				t.Errorf("missing redeem_request_id in consume body: %s", string(rawBody))
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				return
+			}
+			lastRedeemRequestID = rid
 			consumed++
-			_, _ = w.Write([]byte(`{"status":"ok"}`))
+			_, _ = w.Write([]byte(`{"code":"ok","windows_reset":2}`))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -146,6 +168,9 @@ func TestRefreshAndConsumeCodexQuotaV8(t *testing.T) {
 	}
 	if consumed != 1 {
 		t.Fatalf("consumed = %d, want 1", consumed)
+	}
+	if len(lastRedeemRequestID) < 32 {
+		t.Fatalf("expected UUID redeem_request_id, got %q", lastRedeemRequestID)
 	}
 	snapAfter := mgr.CodexQuotaSnapshot("codex-pro.json")
 	if snapAfter == nil || snapAfter.ResetCredits == nil || snapAfter.ResetCredits.AvailableCount != 1 {

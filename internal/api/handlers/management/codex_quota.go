@@ -8,10 +8,12 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -26,9 +28,29 @@ var (
 
 const (
 	codexWhamBetaHeader       = "codex-1"
-	codexWhamOriginatorHeader = "codex_cli_rs"
-	codexWhamUserAgent        = "codex-tui/0.149.1 (Mac OS 26.5.2; arm64)"
+	codexWhamOriginatorHeader = "Codex Desktop"
+	codexWhamUserAgent        = "Codex Desktop/0.170.0 (Mac OS 26.5.2; arm64)"
 )
+
+var (
+	codexResetConsumeMu       sync.Mutex
+	codexResetConsumeInFlight = make(map[string]struct{})
+)
+
+func acquireCodexResetConsumeLock(authID string) func() {
+	codexResetConsumeMu.Lock()
+	if _, busy := codexResetConsumeInFlight[authID]; busy {
+		codexResetConsumeMu.Unlock()
+		return nil
+	}
+	codexResetConsumeInFlight[authID] = struct{}{}
+	codexResetConsumeMu.Unlock()
+	return func() {
+		codexResetConsumeMu.Lock()
+		delete(codexResetConsumeInFlight, authID)
+		codexResetConsumeMu.Unlock()
+	}
+}
 
 func (h *Handler) lookupCodexQuotaTarget(c *gin.Context) (*coreauth.Auth, bool) {
 	if h == nil || h.authManager == nil {
@@ -77,7 +99,14 @@ func (h *Handler) lookupCodexQuotaTarget(c *gin.Context) (*coreauth.Auth, bool) 
 	return targetAuth, true
 }
 
-func codexAccountIDForQuota(auth *coreauth.Auth) string {
+func codexAccountIDForQuota(auth *coreauth.Auth, accessToken string) string {
+	if tok := strings.TrimSpace(accessToken); tok != "" {
+		if claims, err := codex.ParseJWTToken(tok); err == nil && claims != nil {
+			if acct := strings.TrimSpace(claims.CodexAuthInfo.ChatgptAccountID); acct != "" {
+				return acct
+			}
+		}
+	}
 	if auth == nil || auth.Metadata == nil {
 		return ""
 	}
@@ -111,11 +140,16 @@ func (h *Handler) doCodexWhamRequest(ctx context.Context, auth *coreauth.Auth, m
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", codexWhamUserAgent)
 	req.Header.Set("Openai-Beta", codexWhamBetaHeader)
+	req.Header.Set("Oai-Language", "zh-CN")
 	req.Header.Set("Originator", codexWhamOriginatorHeader)
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-Mode", "no-cors")
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Priority", "u=4, i")
 	if len(body) > 0 {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if acct := codexAccountIDForQuota(auth); acct != "" {
+	if acct := codexAccountIDForQuota(auth, accessToken); acct != "" {
 		req.Header.Set("Chatgpt-Account-Id", acct)
 	}
 
@@ -138,6 +172,20 @@ func (h *Handler) doCodexWhamRequest(ctx context.Context, auth *coreauth.Auth, m
 	return resp.StatusCode, respBody, nil
 }
 
+func (h *Handler) doCodexWhamRequestWithRefresh(ctx context.Context, auth *coreauth.Auth, method, targetURL string, body []byte) (*coreauth.Auth, int, []byte, error) {
+	status, respBody, err := h.doCodexWhamRequest(ctx, auth, method, targetURL, body)
+	if err != nil {
+		return auth, status, respBody, err
+	}
+	if (status == http.StatusUnauthorized || status == http.StatusForbidden) && h != nil && h.authManager != nil && auth != nil {
+		if refreshed, errRefresh := h.authManager.ForceRefreshAuth(ctx, auth.ID); errRefresh == nil && refreshed != nil {
+			status2, respBody2, err2 := h.doCodexWhamRequest(ctx, refreshed, method, targetURL, body)
+			return refreshed, status2, respBody2, err2
+		}
+	}
+	return auth, status, respBody, nil
+}
+
 // RefreshCodexQuotaV8 fetches live /wham/usage and /wham/rate-limit-reset-credits for one Codex credential,
 // persists the result into the server-side quota snapshot cache, and returns the updated credential view.
 func (h *Handler) RefreshCodexQuotaV8(c *gin.Context) {
@@ -148,7 +196,10 @@ func (h *Handler) RefreshCodexQuotaV8(c *gin.Context) {
 	ctx := c.Request.Context()
 	now := time.Now().UTC()
 
-	usageStatus, usageBody, errUsage := h.doCodexWhamRequest(ctx, targetAuth, http.MethodGet, codexWhamUsageURL, nil)
+	var usageStatus int
+	var usageBody []byte
+	var errUsage error
+	targetAuth, usageStatus, usageBody, errUsage = h.doCodexWhamRequestWithRefresh(ctx, targetAuth, http.MethodGet, codexWhamUsageURL, nil)
 	if errUsage != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to query upstream usage: %v", errUsage)})
 		return
@@ -174,7 +225,7 @@ func (h *Handler) RefreshCodexQuotaV8(c *gin.Context) {
 	if errReset != nil {
 		resetWarning = fmt.Sprintf("reset_credits_query_failed: %v", errReset)
 	} else if resetStatus >= 200 && resetStatus < 300 {
-		snap.ResetCredits = parseCodexResetCreditsBody(resetBody, now)
+		snap.ResetCredits = mergeCodexResetCredits(snap.ResetCredits, parseCodexResetCreditsBody(resetBody, now), now)
 	} else if resetStatus != http.StatusNotFound {
 		resetWarning = fmt.Sprintf("reset_credits_status_%d", resetStatus)
 	}
@@ -199,27 +250,56 @@ func (h *Handler) ConsumeCodexResetCreditV8(c *gin.Context) {
 	if !ok {
 		return
 	}
+	releaseLock := acquireCodexResetConsumeLock(targetAuth.ID)
+	if releaseLock == nil {
+		c.JSON(http.StatusConflict, gin.H{"error": "reset credit consumption already in progress for this credential"})
+		return
+	}
+	defer releaseLock()
+
 	ctx := c.Request.Context()
 	now := time.Now().UTC()
 
-	consumeStatus, consumeBody, errConsume := h.doCodexWhamRequest(ctx, targetAuth, http.MethodPost, codexWhamResetConsumeURL, []byte(`{}`))
+	redeemPayload, errMarshal := json.Marshal(map[string]string{
+		"redeem_request_id": uuid.NewString(),
+	})
+	if errMarshal != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to build redeem request"})
+		return
+	}
+
+	var consumeStatus int
+	var consumeBody []byte
+	var errConsume error
+	targetAuth, consumeStatus, consumeBody, errConsume = h.doCodexWhamRequestWithRefresh(ctx, targetAuth, http.MethodPost, codexWhamResetConsumeURL, redeemPayload)
 	if errConsume != nil {
 		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to consume reset credit: %v", errConsume)})
 		return
 	}
 	if consumeStatus < 200 || consumeStatus >= 300 {
 		msg := strings.TrimSpace(string(consumeBody))
-		if len(msg) > 240 {
-			msg = msg[:240]
+		if len(msg) > 512 {
+			msg = msg[:512]
 		}
 		if msg == "" {
 			msg = fmt.Sprintf("upstream reset consume returned status %d", consumeStatus)
 		}
-		c.JSON(http.StatusBadGateway, gin.H{
+		httpCode := http.StatusBadGateway
+		if consumeStatus == http.StatusUnauthorized || consumeStatus == http.StatusForbidden || consumeStatus == http.StatusTooManyRequests {
+			httpCode = consumeStatus
+		}
+		c.JSON(httpCode, gin.H{
 			"error":           msg,
 			"upstream_status": consumeStatus,
 		})
 		return
+	}
+
+	var consumeResp map[string]any
+	if len(bytes.TrimSpace(consumeBody)) > 0 {
+		dec := json.NewDecoder(bytes.NewReader(consumeBody))
+		dec.UseNumber()
+		_ = dec.Decode(&consumeResp)
 	}
 
 	// Clear any active cooldown on this credential so traffic can resume immediately.
@@ -234,7 +314,7 @@ func (h *Handler) ConsumeCodexResetCreditV8(c *gin.Context) {
 		snap = parseCodexWhamUsageSnapshot(usageBody, now)
 		if snap != nil {
 			if resetStatus, resetBody, errReset := h.doCodexWhamRequest(ctx, targetAuth, http.MethodGet, codexWhamResetCreditsURL, nil); errReset == nil && resetStatus >= 200 && resetStatus < 300 {
-				snap.ResetCredits = parseCodexResetCreditsBody(resetBody, now)
+				snap.ResetCredits = mergeCodexResetCredits(snap.ResetCredits, parseCodexResetCreditsBody(resetBody, now), now)
 			}
 			h.authManager.SetCodexQuotaSnapshot(targetAuth.ID, snap)
 		}
@@ -247,6 +327,16 @@ func (h *Handler) ConsumeCodexResetCreditV8(c *gin.Context) {
 		"status":         "ok",
 		"quota_snapshot": snap,
 		"credential":     entry,
+	}
+	if consumeResp != nil {
+		if code := stringVal(consumeResp["code"]); code != "" {
+			resp["code"] = code
+		}
+		if wr, okWR := int64Val(consumeResp["windows_reset"]); okWR {
+			resp["windows_reset"] = wr
+		} else if wr, okWR := int64Val(consumeResp["windowsReset"]); okWR {
+			resp["windows_reset"] = wr
+		}
 	}
 	if warning != "" {
 		resp["warning"] = warning
@@ -312,17 +402,56 @@ func parseCodexWhamUsageSnapshot(body []byte, now time.Time) *coreauth.CodexQuot
 		}
 	}
 
-	if plan == "" && primary == nil && secondary == nil && credits == nil {
+	var usageResetCredits *coreauth.CodexResetCreditsSnapshot
+	if rawRC, ok := raw["rate_limit_reset_credits"].(map[string]any); ok && rawRC != nil {
+		if encoded, errEnc := json.Marshal(rawRC); errEnc == nil {
+			usageResetCredits = parseCodexResetCreditsBody(encoded, now)
+		}
+	} else if rawRC, ok := raw["rateLimitResetCredits"].(map[string]any); ok && rawRC != nil {
+		if encoded, errEnc := json.Marshal(rawRC); errEnc == nil {
+			usageResetCredits = parseCodexResetCreditsBody(encoded, now)
+		}
+	}
+
+	if plan == "" && primary == nil && secondary == nil && credits == nil && usageResetCredits == nil {
 		return nil
 	}
 	return &coreauth.CodexQuotaSnapshot{
-		PlanType:  plan,
-		Primary:   primary,
-		Secondary: secondary,
-		Credits:   credits,
-		Source:    "wham_usage",
-		FetchedAt: nowISO,
+		PlanType:     plan,
+		Primary:      primary,
+		Secondary:    secondary,
+		Credits:      credits,
+		ResetCredits: usageResetCredits,
+		Source:       "wham_usage",
+		FetchedAt:    nowISO,
 	}
+}
+
+func mergeCodexResetCredits(fromUsage, fromDetails *coreauth.CodexResetCreditsSnapshot, now time.Time) *coreauth.CodexResetCreditsSnapshot {
+	if fromUsage == nil && fromDetails == nil {
+		return nil
+	}
+	merged := &coreauth.CodexResetCreditsSnapshot{
+		FetchedAt: now.UTC().Format(time.RFC3339),
+	}
+	if fromUsage != nil {
+		merged.AvailableCount = fromUsage.AvailableCount
+		if len(fromUsage.Credits) > 0 {
+			merged.Credits = append([]coreauth.CodexResetCreditItem(nil), fromUsage.Credits...)
+		}
+	}
+	if fromDetails != nil {
+		if fromDetails.AvailableCount >= 0 {
+			merged.AvailableCount = fromDetails.AvailableCount
+		}
+		if len(fromDetails.Credits) > 0 || fromDetails.AvailableCount == 0 {
+			merged.Credits = append([]coreauth.CodexResetCreditItem(nil), fromDetails.Credits...)
+		}
+	}
+	if merged.AvailableCount < 0 {
+		merged.AvailableCount = 0
+	}
+	return merged
 }
 
 func parseWhamWindow(raw map[string]any, defaultID string, now time.Time) *coreauth.CodexWindowSnapshot {
