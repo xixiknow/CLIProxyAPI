@@ -1352,6 +1352,9 @@ oauth:
       #   service-token: ""
       #   service-token-file: ""
       #   workspace-policy: "auto"
+      #   auto-relogin-enabled: false
+      #   auto-relogin-interval-seconds: 60
+      #   auto-relogin-max-concurrency: 2
 
       # Default headers for Codex OAuth model requests.
       # These are used only for file-backed/OAuth Codex requests when the client

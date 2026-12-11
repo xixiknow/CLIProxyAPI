@@ -378,6 +378,10 @@ func (s *Server) Start() error {
 	s.muxHTTPListener = httpListener
 	s.listenerMu.Unlock()
 
+	if s.mgmt != nil {
+		s.mgmt.StartCodexAuthServiceMaintainer(context.Background())
+	}
+
 	httpErrCh := make(chan error, 1)
 	acceptErrCh := make(chan error, 1)
 
@@ -455,6 +459,10 @@ func (s *Server) Start() error {
 //   - error: An error if the server fails to stop
 func (s *Server) Stop(ctx context.Context) error {
 	log.Debug("Stopping API server...")
+
+	if s.mgmt != nil {
+		s.mgmt.StopCodexAuthServiceMaintainer()
+	}
 
 	if s.keepAliveEnabled {
 		select {

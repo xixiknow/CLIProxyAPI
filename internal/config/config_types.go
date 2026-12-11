@@ -473,11 +473,24 @@ type CodexAuthServiceConfig struct {
 	// WorkspacePolicy configures default workspace selection: "auto" (default),
 	// "prefer_organization", or "prefer_personal".
 	WorkspacePolicy string `yaml:"workspace-policy,omitempty" json:"workspace-policy,omitempty"`
+	// AutoReloginEnabled enables background login-state maintenance so managed Codex/SIWC
+	// credentials automatically re-authenticate via codex-auth-service after login drops.
+	AutoReloginEnabled bool `yaml:"auto-relogin-enabled,omitempty" json:"auto-relogin-enabled,omitempty"`
+	// AutoReloginIntervalSeconds controls the polling interval (seconds) for checking dropped logins.
+	// Defaults to 60 seconds (clamped to 15..3600).
+	AutoReloginIntervalSeconds int `yaml:"auto-relogin-interval-seconds,omitempty" json:"auto-relogin-interval-seconds,omitempty"`
+	// AutoReloginMaxConcurrency limits concurrent background re-login jobs.
+	// Defaults to 2 (clamped to 1..16).
+	AutoReloginMaxConcurrency int `yaml:"auto-relogin-max-concurrency,omitempty" json:"auto-relogin-max-concurrency,omitempty"`
 }
 
 // DefaultCodexAuthServiceWorkspacePolicy is the default workspace selection policy
 // sent to codex-auth-service when none is configured.
-const DefaultCodexAuthServiceWorkspacePolicy = "auto"
+const (
+	DefaultCodexAuthServiceWorkspacePolicy            = "auto"
+	DefaultCodexAuthServiceAutoReloginIntervalSeconds = 60
+	DefaultCodexAuthServiceAutoReloginMaxConcurrency  = 2
+)
 
 // EffectiveBaseURL returns the trimmed base URL without a trailing slash.
 func (c CodexAuthServiceConfig) EffectiveBaseURL() string {
@@ -490,6 +503,33 @@ func (c CodexAuthServiceConfig) EffectiveWorkspacePolicy() string {
 		return v
 	}
 	return DefaultCodexAuthServiceWorkspacePolicy
+}
+
+// EffectiveAutoReloginInterval returns the effective check interval for background auto-relogin.
+func (c CodexAuthServiceConfig) EffectiveAutoReloginInterval() time.Duration {
+	secs := c.AutoReloginIntervalSeconds
+	if secs <= 0 {
+		secs = DefaultCodexAuthServiceAutoReloginIntervalSeconds
+	}
+	if secs < 15 {
+		secs = 15
+	}
+	if secs > 3600 {
+		secs = 3600
+	}
+	return time.Duration(secs) * time.Second
+}
+
+// EffectiveAutoReloginMaxConcurrency returns the effective max concurrency for background auto-relogin.
+func (c CodexAuthServiceConfig) EffectiveAutoReloginMaxConcurrency() int {
+	n := c.AutoReloginMaxConcurrency
+	if n <= 0 {
+		n = DefaultCodexAuthServiceAutoReloginMaxConcurrency
+	}
+	if n > 16 {
+		n = 16
+	}
+	return n
 }
 
 // ResolveServiceToken resolves the Bearer token from ServiceToken or ServiceTokenFile.

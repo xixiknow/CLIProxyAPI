@@ -18,6 +18,8 @@ func TestInjectManagementCodexAuthServiceControls(t *testing.T) {
 		managementSIWCUIScriptMarker,
 		"/v8/management/oauth/codex-auth-service/login",
 		"/v8/management/oauth/codex-auth-service/siwc-bind",
+		"/v8/management/oauth/codex-auth-service/accounts",
+		"/v8/management/oauth/codex-auth-service/accounts/relogin",
 		"OAuthFlowDialog-module__dialog___",
 		"LoginProxyField-module__root___",
 		"cfg-field-codexAuthService",
@@ -25,6 +27,9 @@ func TestInjectManagementCodexAuthServiceControls(t *testing.T) {
 		"自动绑定 (Auth Service)",
 		"granting_consent",
 		"AUTH_ALLOW_DIRECT=true",
+		"auto_relogin_enabled",
+		"save_for_auto_relogin",
+		"登录状态维护列表",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("injected HTML missing %q", want)

@@ -63,12 +63,30 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       clear_service_token: false,
       service_token_file: '',
       workspace_policy: 'auto',
+      auto_relogin_enabled: false,
+      auto_relogin_interval_seconds: 60,
+      auto_relogin_max_concurrency: 2,
       has_service_token: false
     },
     configStatusText: '',
     configStatusErr: false,
     healthText: '',
     healthOk: null,
+
+    // Managed auto-relogin accounts state
+    accountsLoaded: false,
+    accountsLoading: false,
+    accounts: [],
+    accountsError: '',
+    accountsGlobalPausedUntil: '',
+    accountsNotice: '',
+    accountsNoticeErr: false,
+    accountsTriggeringSweep: false,
+    editingAccountId: '',
+    editAccountForm: {
+      password: '',
+      mfa_secret: ''
+    },
 
     // Codex OAuth modal state
     modalMode: 'browser', // 'browser' | 'auto'
@@ -82,7 +100,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       mfa_secret: '',
       workspace_policy: 'auto',
       expected_account_id: '',
-      bind_siwc: false
+      bind_siwc: false,
+      save_for_auto_relogin: true
     },
     singleBusy: false,
     singleState: '',
@@ -98,6 +117,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     batchConcurrency: 3,
     batchWorkspacePolicy: 'auto',
     batchBindSIWC: false,
+    batchSaveForAutoRelogin: true,
     batchRunning: false,
     batchStopped: false,
     batchItems: [], // { id, lineNo, email, password, mfa_secret, expected_account_id, status, stage, state, taskId, proxyMode, authId, accountId, planType, siwcBound, siwcError, error }
@@ -114,7 +134,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       email: '',
       password: '',
       mfa_secret: '',
-      agent_name: ''
+      agent_name: '',
+      save_for_auto_relogin: true
     },
     siwcSingleBusy: false,
     siwcSingleState: '',
@@ -127,6 +148,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     siwcBatchText: '',
     siwcBatchConcurrency: 3,
     siwcBatchAgentName: '',
+    siwcBatchSaveForAutoRelogin: true,
     siwcBatchRunning: false,
     siwcBatchStopped: false,
     siwcBatchItems: []
@@ -274,7 +296,22 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       '.cpa-cas-batch-status.err{color:var(--error-color,#c43a2c);}',
       '.cpa-cas-batch-status.run{color:var(--primary-color,#0e3f66);}',
       '.cpa-cas-cfg-box{display:flex;flex-direction:column;gap:10px;padding-top:6px;width:100%;}',
-      '.cpa-cas-cfg-inline{padding:10px 12px;border-radius:9px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);display:flex;flex-direction:column;gap:10px;}'
+      '.cpa-cas-cfg-inline{padding:10px 12px;border-radius:9px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);display:flex;flex-direction:column;gap:10px;}',
+      '.cpa-cas-btn.sm{padding:4px 9px;font-size:11px;border-radius:6px;}',
+      '.cpa-cas-maint-section{display:flex;flex-direction:column;gap:10px;margin-top:14px;padding-top:14px;border-top:1px solid var(--border-color,#e0dcd2);}',
+      '.cpa-cas-maint-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.cpa-cas-maint-title{font-size:13px;font-weight:700;color:var(--text-primary,#16161a);}',
+      '.cpa-cas-maint-list{display:flex;flex-direction:column;gap:8px;}',
+      '.cpa-cas-maint-row{display:flex;flex-direction:column;gap:7px;padding:10px 12px;border-radius:9px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-primary,#fbfaf6);}',
+      '.cpa-cas-maint-row-top{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.cpa-cas-maint-badges{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}',
+      '.cpa-cas-badge{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;font-size:11px;font-weight:600;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-secondary,#4d4c52);}',
+      '.cpa-cas-badge.ok{border-color:var(--success-badge-border,#1b7d5252);background:var(--success-badge-bg,#1b7d521a);color:var(--success-badge-text,#165f3f);}',
+      '.cpa-cas-badge.warn{border-color:var(--warning-border,#b4530952);background:var(--warning-bg,#b453091a);color:var(--warning-text,#8a4005);}',
+      '.cpa-cas-badge.err{border-color:var(--failure-badge-border,#c43a2c52);background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);}',
+      '.cpa-cas-maint-toggles{display:flex;align-items:center;gap:12px;flex-wrap:wrap;}',
+      '.cpa-cas-maint-meta{font-size:11px;color:var(--text-secondary,#4d4c52);line-height:1.4;word-break:break-word;}',
+      '.cpa-cas-inline-edit{display:flex;flex-direction:column;gap:8px;padding:8px 10px;border-radius:8px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);}'
     ].join('');
     document.head.appendChild(styleEl);
   }
@@ -305,10 +342,16 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       state.configForm.clear_service_token = false;
       state.configForm.service_token_file = data.service_token_file || '';
       state.configForm.workspace_policy = data.workspace_policy || 'auto';
+      state.configForm.auto_relogin_enabled = Boolean(data.auto_relogin_enabled);
+      state.configForm.auto_relogin_interval_seconds = Number(data.auto_relogin_interval_seconds) || 60;
+      state.configForm.auto_relogin_max_concurrency = Number(data.auto_relogin_max_concurrency) || 2;
       state.configForm.has_service_token = Boolean(data.has_service_token);
       state.singleForm.workspace_policy = state.configForm.workspace_policy;
       state.batchWorkspacePolicy = state.configForm.workspace_policy;
       renderAll();
+      if (!state.accountsLoaded && !state.accountsLoading) {
+        loadAccounts();
+      }
     }).catch(function (err) {
       state.loadingConfig = false;
       state.configStatusText = '读取配置失败: ' + (err && err.message ? err.message : err);
@@ -323,12 +366,21 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     state.configStatusText = '保存配置中...';
     state.configStatusErr = false;
     renderAll();
+    var intervalSecs = parseInt(state.configForm.auto_relogin_interval_seconds, 10);
+    if (isNaN(intervalSecs)) intervalSecs = 60;
+    intervalSecs = Math.max(15, Math.min(3600, intervalSecs));
+    var maxConc = parseInt(state.configForm.auto_relogin_max_concurrency, 10);
+    if (isNaN(maxConc)) maxConc = 2;
+    maxConc = Math.max(1, Math.min(16, maxConc));
     var payload = {
       base_url: state.configForm.base_url.trim(),
       service_token: state.configForm.service_token.trim(),
       clear_service_token: Boolean(state.configForm.clear_service_token),
       service_token_file: state.configForm.service_token_file.trim(),
-      workspace_policy: state.configForm.workspace_policy || 'auto'
+      workspace_policy: state.configForm.workspace_policy || 'auto',
+      auto_relogin_enabled: Boolean(state.configForm.auto_relogin_enabled),
+      auto_relogin_interval_seconds: intervalSecs,
+      auto_relogin_max_concurrency: maxConc
     };
     prevFetch(apiURL('/v8/management/oauth/codex-auth-service/config'), {
       method: 'PUT',
@@ -348,11 +400,18 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       state.configForm.clear_service_token = false;
       state.configForm.service_token_file = data.service_token_file || '';
       state.configForm.workspace_policy = data.workspace_policy || 'auto';
+      state.configForm.auto_relogin_enabled = Boolean(data.auto_relogin_enabled);
+      state.configForm.auto_relogin_interval_seconds = Number(data.auto_relogin_interval_seconds) || 60;
+      state.configForm.auto_relogin_max_concurrency = Number(data.auto_relogin_max_concurrency) || 2;
       state.configForm.has_service_token = Boolean(data.has_service_token);
       state.singleForm.workspace_policy = state.configForm.workspace_policy;
       state.batchWorkspacePolicy = state.configForm.workspace_policy;
       state.configStatusText = '配置已保存并生效';
       state.configStatusErr = false;
+      if (state.configured) {
+        state.showInlineConfig = false;
+        state.siwcShowInlineConfig = false;
+      }
       renderAll();
     }).catch(function (err) {
       state.savingConfig = false;
@@ -397,6 +456,144 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     });
   }
 
+  // ---- Managed auto-relogin accounts APIs ----
+  function formatTimeShort(iso) {
+    if (!iso) return '';
+    try {
+      var d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      return d.toLocaleString();
+    } catch (e) {
+      return iso;
+    }
+  }
+
+  function loadAccounts() {
+    if (!state.authHeader || !state.authValue || !prevFetch || state.accountsLoading) return;
+    state.accountsLoading = true;
+    state.accountsError = '';
+    renderConfigSection();
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/accounts'), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      state.accountsLoading = false;
+      state.accountsLoaded = true;
+      state.accounts = (data && Array.isArray(data.accounts)) ? data.accounts : [];
+      state.accountsGlobalPausedUntil = (data && data.global_paused_until) ? data.global_paused_until : '';
+      renderConfigSection();
+    }).catch(function (err) {
+      state.accountsLoading = false;
+      state.accountsError = '加载维护列表失败: ' + (err && err.message ? err.message : err);
+      renderConfigSection();
+    });
+  }
+
+  function updateAccountProfile(authId, patch) {
+    if (!prevFetch || !authId) return;
+    var payload = { auth_id: authId };
+    Object.keys(patch || {}).forEach(function (k) { payload[k] = patch[k]; });
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/accounts'), {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (updated) {
+      state.accountsNotice = '已更新维护配置：' + (updated.email || authId);
+      state.accountsNoticeErr = false;
+      if (state.editingAccountId === authId) {
+        state.editingAccountId = '';
+        state.editAccountForm.password = '';
+        state.editAccountForm.mfa_secret = '';
+      }
+      var replaced = false;
+      state.accounts = state.accounts.map(function (it) {
+        if (it.auth_id === authId) {
+          replaced = true;
+          return updated;
+        }
+        return it;
+      });
+      if (!replaced) loadAccounts();
+      renderConfigSection();
+    }).catch(function (err) {
+      state.accountsNotice = '更新失败: ' + (err && err.message ? err.message : err);
+      state.accountsNoticeErr = true;
+      renderConfigSection();
+    });
+  }
+
+  function deleteAccountProfile(authId) {
+    if (!prevFetch || !authId) return;
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/accounts?auth_id=' + encodeURIComponent(authId)), {
+      method: 'DELETE',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function () {
+      state.accounts = state.accounts.filter(function (it) { return it.auth_id !== authId; });
+      if (state.editingAccountId === authId) {
+        state.editingAccountId = '';
+        state.editAccountForm.password = '';
+        state.editAccountForm.mfa_secret = '';
+      }
+      state.accountsNotice = '已移除托管账号：' + authId;
+      state.accountsNoticeErr = false;
+      renderConfigSection();
+    }).catch(function (err) {
+      state.accountsNotice = '移除失败: ' + (err && err.message ? err.message : err);
+      state.accountsNoticeErr = true;
+      renderConfigSection();
+    });
+  }
+
+  function triggerAccountRelogin(authId, mode) {
+    if (!prevFetch) return;
+    var payload = {};
+    if (authId) {
+      payload.auth_id = authId;
+      payload.mode = mode || 'auto';
+    } else {
+      state.accountsTriggeringSweep = true;
+      renderConfigSection();
+    }
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/accounts/relogin'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function () {
+      state.accountsTriggeringSweep = false;
+      state.accountsNotice = authId
+        ? ('已触发后台重登（' + authId + '，模式: ' + (mode || 'auto') + '），稍后可刷新查看结果')
+        : '已触发全量掉线巡检，检测到掉线账号将自动后台重登';
+      state.accountsNoticeErr = false;
+      renderConfigSection();
+      setTimeout(loadAccounts, 1500);
+    }).catch(function (err) {
+      state.accountsTriggeringSweep = false;
+      state.accountsNotice = '触发重登失败: ' + (err && err.message ? err.message : err);
+      state.accountsNoticeErr = true;
+      renderConfigSection();
+    });
+  }
+
   function navigateTo(hashPath) {
     try {
       window.location.hash = '#' + hashPath;
@@ -436,7 +633,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       mfa_secret: state.singleForm.mfa_secret.trim(),
       workspace_policy: state.singleForm.workspace_policy || state.configForm.workspace_policy || 'auto',
       expected_account_id: state.singleForm.expected_account_id.trim(),
-      bind_siwc: Boolean(state.singleForm.bind_siwc)
+      bind_siwc: Boolean(state.singleForm.bind_siwc),
+      save_for_auto_relogin: Boolean(state.singleForm.save_for_auto_relogin)
     };
     if (loginProxy) {
       payload.proxy_url = loginProxy;
@@ -500,6 +698,9 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         state.singleForm.mfa_secret = '';
         state.singleStatusText = '认证成功，凭据已保存';
         state.singleStatusErr = false;
+        if (state.singleForm.save_for_auto_relogin) {
+          loadAccounts();
+        }
       } else {
         state.singleStatusText = '认证失败: ' + (data.error || 'unknown error');
         state.singleStatusErr = true;
@@ -650,6 +851,9 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     });
     if (!hasActive && state.batchRunning) {
       state.batchRunning = false;
+      if (state.batchSaveForAutoRelogin) {
+        loadAccounts();
+      }
       renderModalPanel();
     }
   }
@@ -667,7 +871,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       mfa_secret: item.mfa_secret || '',
       workspace_policy: state.batchWorkspacePolicy || state.configForm.workspace_policy || 'auto',
       expected_account_id: item.expected_account_id || '',
-      bind_siwc: Boolean(state.batchBindSIWC)
+      bind_siwc: Boolean(state.batchBindSIWC),
+      save_for_auto_relogin: Boolean(state.batchSaveForAutoRelogin)
     };
     if (loginProxy) {
       payload.proxy_url = loginProxy;
@@ -883,6 +1088,64 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     fileWrap.appendChild(fileHint);
     box.appendChild(fileWrap);
 
+    var autoReloginLbl = document.createElement('label');
+    autoReloginLbl.className = 'cpa-cas-check';
+    var autoReloginCb = document.createElement('input');
+    autoReloginCb.type = 'checkbox';
+    autoReloginCb.checked = Boolean(state.configForm.auto_relogin_enabled);
+    autoReloginCb.setAttribute('data-cpa-cas-auto-relogin-enabled', '1');
+    autoReloginCb.addEventListener('change', function (e) {
+      state.configForm.auto_relogin_enabled = Boolean(e.target.checked);
+    });
+    autoReloginLbl.appendChild(autoReloginCb);
+    autoReloginLbl.appendChild(document.createTextNode('启用掉线自动重登维护（定期检测 Codex / SIWC 掉线并自动重新登录）'));
+    box.appendChild(autoReloginLbl);
+
+    var maintGrid = document.createElement('div');
+    maintGrid.className = 'cpa-cas-grid2';
+
+    var intWrap = document.createElement('div');
+    intWrap.className = 'cpa-cas-field';
+    var intLbl = document.createElement('label');
+    intLbl.className = 'cpa-cas-label';
+    intLbl.textContent = '掉线巡检间隔（秒，15–3600）';
+    var intIn = document.createElement('input');
+    intIn.type = 'number';
+    intIn.min = '15';
+    intIn.max = '3600';
+    intIn.className = 'cpa-cas-input';
+    intIn.value = String(state.configForm.auto_relogin_interval_seconds || 60);
+    intIn.addEventListener('change', function (e) {
+      var v = parseInt(e.target.value, 10);
+      state.configForm.auto_relogin_interval_seconds = isNaN(v) ? 60 : Math.max(15, Math.min(3600, v));
+      e.target.value = String(state.configForm.auto_relogin_interval_seconds);
+    });
+    intWrap.appendChild(intLbl);
+    intWrap.appendChild(intIn);
+
+    var mConcWrap = document.createElement('div');
+    mConcWrap.className = 'cpa-cas-field';
+    var mConcLbl = document.createElement('label');
+    mConcLbl.className = 'cpa-cas-label';
+    mConcLbl.textContent = '自动重登最大并发（1–16）';
+    var mConcIn = document.createElement('input');
+    mConcIn.type = 'number';
+    mConcIn.min = '1';
+    mConcIn.max = '16';
+    mConcIn.className = 'cpa-cas-input';
+    mConcIn.value = String(state.configForm.auto_relogin_max_concurrency || 2);
+    mConcIn.addEventListener('change', function (e) {
+      var v = parseInt(e.target.value, 10);
+      state.configForm.auto_relogin_max_concurrency = isNaN(v) ? 2 : Math.max(1, Math.min(16, v));
+      e.target.value = String(state.configForm.auto_relogin_max_concurrency);
+    });
+    mConcWrap.appendChild(mConcLbl);
+    mConcWrap.appendChild(mConcIn);
+
+    maintGrid.appendChild(intWrap);
+    maintGrid.appendChild(mConcWrap);
+    box.appendChild(maintGrid);
+
     if (state.healthText) {
       var hBox = document.createElement('div');
       hBox.className = 'cpa-cas-banner ' + (state.healthOk === true ? 'ok' : (state.healthOk === false ? 'err' : ''));
@@ -1003,7 +1266,295 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     if (state.authValue && !state.configLoaded && !state.loadingConfig) {
       loadConfig();
     }
+    if (state.authValue && !state.accountsLoaded && !state.accountsLoading) {
+      loadAccounts();
+    }
     renderConfigSection();
+  }
+
+  function buildStatusBadge(text, kind) {
+    var span = document.createElement('span');
+    span.className = 'cpa-cas-badge' + (kind ? (' ' + kind) : '');
+    span.textContent = text;
+    return span;
+  }
+
+  function buildAccountsMaintenanceSection() {
+    var sec = document.createElement('div');
+    sec.className = 'cpa-cas-maint-section';
+    sec.setAttribute('data-cpa-cas-maint-section', '1');
+
+    var head = document.createElement('div');
+    head.className = 'cpa-cas-maint-head';
+
+    var title = document.createElement('div');
+    title.className = 'cpa-cas-maint-title';
+    title.textContent = '登录状态维护列表（' + state.accounts.length + '）';
+    head.appendChild(title);
+
+    var headActions = document.createElement('div');
+    headActions.className = 'cpa-cas-actions';
+
+    var refreshBtn = document.createElement('button');
+    refreshBtn.type = 'button';
+    refreshBtn.className = 'cpa-cas-btn sm';
+    refreshBtn.disabled = state.accountsLoading || !state.authValue;
+    refreshBtn.textContent = state.accountsLoading ? '刷新中...' : '刷新状态';
+    refreshBtn.addEventListener('click', loadAccounts);
+    headActions.appendChild(refreshBtn);
+
+    var sweepBtn = document.createElement('button');
+    sweepBtn.type = 'button';
+    sweepBtn.className = 'cpa-cas-btn sm primary';
+    sweepBtn.disabled = state.accountsTriggeringSweep || !state.configured || state.accounts.length === 0;
+    sweepBtn.textContent = state.accountsTriggeringSweep ? '触发中...' : '立即巡检掉线账号';
+    sweepBtn.addEventListener('click', function () { triggerAccountRelogin('', ''); });
+    headActions.appendChild(sweepBtn);
+
+    head.appendChild(headActions);
+    sec.appendChild(head);
+
+    if (state.accountsGlobalPausedUntil) {
+      var pauseBanner = document.createElement('div');
+      pauseBanner.className = 'cpa-cas-banner warn';
+      pauseBanner.textContent = 'Auth Service 暂时不可用，自动巡检已暂停至 ' + formatTimeShort(state.accountsGlobalPausedUntil) + '。';
+      sec.appendChild(pauseBanner);
+    }
+
+    if (state.accountsError) {
+      var errBanner = document.createElement('div');
+      errBanner.className = 'cpa-cas-banner err';
+      errBanner.textContent = state.accountsError;
+      sec.appendChild(errBanner);
+    }
+    if (state.accountsNotice) {
+      var noticeBanner = document.createElement('div');
+      noticeBanner.className = 'cpa-cas-banner ' + (state.accountsNoticeErr ? 'err' : 'ok');
+      noticeBanner.textContent = state.accountsNotice;
+      sec.appendChild(noticeBanner);
+    }
+
+    if (state.accounts.length === 0) {
+      var emptyHint = document.createElement('div');
+      emptyHint.className = 'cpa-cas-hint';
+      emptyHint.textContent = '暂无托管账号。在 OAuth 页面执行 Codex 自动登录或 SIWC 自动绑定时勾选「托管账号以便掉线后自动重登」，账号密钥将以本地 AES-256-GCM 加密写入保险库并在掉线时自动恢复。';
+      sec.appendChild(emptyHint);
+      return sec;
+    }
+
+    var list = document.createElement('div');
+    list.className = 'cpa-cas-maint-list';
+
+    state.accounts.forEach(function (acc) {
+      var row = document.createElement('div');
+      row.className = 'cpa-cas-maint-row';
+
+      var top = document.createElement('div');
+      top.className = 'cpa-cas-maint-row-top';
+
+      var idWrap = document.createElement('div');
+      var emailEl = document.createElement('strong');
+      emailEl.style.fontSize = '12px';
+      emailEl.textContent = acc.email || acc.auth_id;
+      idWrap.appendChild(emailEl);
+      if (acc.email && acc.auth_id) {
+        var authCode = document.createElement('div');
+        authCode.className = 'cpa-cas-code';
+        authCode.textContent = acc.auth_id;
+        idWrap.appendChild(authCode);
+      }
+      top.appendChild(idWrap);
+
+      var badges = document.createElement('div');
+      badges.className = 'cpa-cas-maint-badges';
+
+      var codexLabel = 'Codex: ' + (acc.codex_status || 'unknown');
+      var codexKind = '';
+      if (acc.codex_status === 'healthy') { codexLabel = 'Codex: 正常'; codexKind = 'ok'; }
+      else if (acc.codex_status === 'dropped') { codexLabel = 'Codex: 已掉线'; codexKind = 'err'; }
+      else if (acc.codex_status === 'disabled') { codexLabel = 'Codex: 已禁用'; codexKind = ''; }
+      else if (acc.codex_status === 'missing') { codexLabel = 'Codex: 凭证缺失'; codexKind = 'warn'; }
+      badges.appendChild(buildStatusBadge(codexLabel, codexKind));
+
+      var siwcLabel = 'SIWC: ' + (acc.siwc_status || 'off');
+      var siwcKind = '';
+      if (acc.siwc_status === 'valid' || acc.siwc_status === 'active' || acc.siwc_status === 'on' || acc.siwc_status === 'bound') {
+        siwcLabel = 'SIWC: 正常'; siwcKind = 'ok';
+      } else if (acc.siwc_status === 'invalid') {
+        siwcLabel = 'SIWC: 已失效'; siwcKind = 'err';
+      } else if (acc.siwc_status === 'off') {
+        siwcLabel = 'SIWC: 未绑定'; siwcKind = '';
+      } else if (acc.siwc_status === 'missing') {
+        siwcLabel = 'SIWC: 缺失'; siwcKind = 'warn';
+      }
+      badges.appendChild(buildStatusBadge(siwcLabel, siwcKind));
+
+      if (acc.in_flight) {
+        badges.appendChild(buildStatusBadge('重登中...', 'warn'));
+      }
+      if (acc.stopped_reason) {
+        badges.appendChild(buildStatusBadge('已熔断: ' + acc.stopped_reason, 'err'));
+      }
+      top.appendChild(badges);
+      row.appendChild(top);
+
+      var toggles = document.createElement('div');
+      toggles.className = 'cpa-cas-maint-toggles';
+
+      var addToggle = function (labelText, checked, fieldKey) {
+        var l = document.createElement('label');
+        l.className = 'cpa-cas-check';
+        var c = document.createElement('input');
+        c.type = 'checkbox';
+        c.checked = Boolean(checked);
+        c.addEventListener('change', function (e) {
+          var patch = {};
+          patch[fieldKey] = Boolean(e.target.checked);
+          updateAccountProfile(acc.auth_id, patch);
+        });
+        l.appendChild(c);
+        l.appendChild(document.createTextNode(labelText));
+        toggles.appendChild(l);
+      };
+      addToggle('启用自动维护', acc.enabled, 'enabled');
+      addToggle('维护 Codex', acc.maintain_codex, 'maintain_codex');
+      addToggle('维护 SIWC', acc.maintain_siwc, 'maintain_siwc');
+      row.appendChild(toggles);
+
+      var metaParts = [];
+      if (acc.last_relogin_at) {
+        metaParts.push('上次重登: ' + formatTimeShort(acc.last_relogin_at) + (acc.last_relogin_target ? ' (' + acc.last_relogin_target + ')' : ''));
+      }
+      if (acc.next_retry_after) {
+        metaParts.push('下次重试: ' + formatTimeShort(acc.next_retry_after));
+      }
+      if (acc.last_error) {
+        metaParts.push('最近错误: ' + acc.last_error);
+      }
+      if (metaParts.length > 0) {
+        var metaEl = document.createElement('div');
+        metaEl.className = 'cpa-cas-maint-meta';
+        metaEl.textContent = metaParts.join(' · ');
+        row.appendChild(metaEl);
+      }
+
+      var rowActions = document.createElement('div');
+      rowActions.className = 'cpa-cas-actions';
+
+      var reloginBtn = document.createElement('button');
+      reloginBtn.type = 'button';
+      reloginBtn.className = 'cpa-cas-btn sm primary';
+      reloginBtn.disabled = !state.configured || Boolean(acc.in_flight) || !acc.has_password;
+      reloginBtn.textContent = acc.in_flight ? '重登中...' : '立即重登';
+      reloginBtn.addEventListener('click', function () {
+        var mode = 'auto';
+        if (!acc.needs_relogin_codex && !acc.needs_relogin_siwc) {
+          if (acc.maintain_codex && acc.maintain_siwc) mode = 'both';
+          else if (acc.maintain_siwc) mode = 'siwc';
+          else mode = 'codex';
+        }
+        triggerAccountRelogin(acc.auth_id, mode);
+      });
+      rowActions.appendChild(reloginBtn);
+
+      var editBtn = document.createElement('button');
+      editBtn.type = 'button';
+      editBtn.className = 'cpa-cas-btn sm';
+      editBtn.textContent = state.editingAccountId === acc.auth_id ? '取消编辑' : '更新密钥';
+      editBtn.addEventListener('click', function () {
+        if (state.editingAccountId === acc.auth_id) {
+          state.editingAccountId = '';
+        } else {
+          state.editingAccountId = acc.auth_id;
+        }
+        state.editAccountForm.password = '';
+        state.editAccountForm.mfa_secret = '';
+        renderConfigSection();
+      });
+      rowActions.appendChild(editBtn);
+
+      if (acc.stopped_reason || acc.consecutive_fails > 0) {
+        var resetBtn = document.createElement('button');
+        resetBtn.type = 'button';
+        resetBtn.className = 'cpa-cas-btn sm';
+        resetBtn.textContent = '重置熔断';
+        resetBtn.addEventListener('click', function () {
+          updateAccountProfile(acc.auth_id, { reset_failure: true });
+        });
+        rowActions.appendChild(resetBtn);
+      }
+
+      var delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'cpa-cas-btn sm danger';
+      delBtn.textContent = '移除托管';
+      delBtn.addEventListener('click', function () {
+        deleteAccountProfile(acc.auth_id);
+      });
+      rowActions.appendChild(delBtn);
+
+      row.appendChild(rowActions);
+
+      if (state.editingAccountId === acc.auth_id) {
+        var editBox = document.createElement('div');
+        editBox.className = 'cpa-cas-inline-edit';
+        var editGrid = document.createElement('div');
+        editGrid.className = 'cpa-cas-grid2';
+
+        var epWrap = document.createElement('div');
+        epWrap.className = 'cpa-cas-field';
+        var epLbl = document.createElement('label');
+        epLbl.className = 'cpa-cas-label';
+        epLbl.textContent = '新密码（留空保持不变）';
+        var epIn = document.createElement('input');
+        epIn.type = 'password';
+        epIn.autocomplete = 'off';
+        epIn.className = 'cpa-cas-input';
+        epIn.value = state.editAccountForm.password;
+        epIn.addEventListener('input', function (e) { state.editAccountForm.password = e.target.value; });
+        epWrap.appendChild(epLbl);
+        epWrap.appendChild(epIn);
+
+        var emWrap = document.createElement('div');
+        emWrap.className = 'cpa-cas-field';
+        var emLbl = document.createElement('label');
+        emLbl.className = 'cpa-cas-label';
+        emLbl.textContent = '新 TOTP 密钥（留空保持不变）';
+        var emIn = document.createElement('input');
+        emIn.type = 'password';
+        emIn.autocomplete = 'off';
+        emIn.className = 'cpa-cas-input';
+        emIn.value = state.editAccountForm.mfa_secret;
+        emIn.addEventListener('input', function (e) { state.editAccountForm.mfa_secret = e.target.value; });
+        emWrap.appendChild(emLbl);
+        emWrap.appendChild(emIn);
+
+        editGrid.appendChild(epWrap);
+        editGrid.appendChild(emWrap);
+        editBox.appendChild(editGrid);
+
+        var editActions = document.createElement('div');
+        editActions.className = 'cpa-cas-actions';
+        var saveSecretBtn = document.createElement('button');
+        saveSecretBtn.type = 'button';
+        saveSecretBtn.className = 'cpa-cas-btn sm primary';
+        saveSecretBtn.textContent = '保存密钥并清除熔断';
+        saveSecretBtn.addEventListener('click', function () {
+          var patch = { reset_failure: true };
+          if (state.editAccountForm.password) patch.password = state.editAccountForm.password;
+          if (state.editAccountForm.mfa_secret.trim()) patch.mfa_secret = state.editAccountForm.mfa_secret.trim();
+          updateAccountProfile(acc.auth_id, patch);
+        });
+        editActions.appendChild(saveSecretBtn);
+        editBox.appendChild(editActions);
+        row.appendChild(editBox);
+      }
+
+      list.appendChild(row);
+    });
+
+    sec.appendChild(list);
+    return sec;
   }
 
   function renderConfigSection() {
@@ -1012,6 +1563,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     if (!host) return;
     host.innerHTML = '';
     host.appendChild(buildConfigFormContent());
+    host.appendChild(buildAccountsMaintenanceSection());
   }
 
   // ---- Mount 2: /oauth native Codex OAuth modal unification ----
@@ -1143,12 +1695,16 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     ].forEach(function (t) {
       var b = document.createElement('button');
       b.type = 'button';
-      b.className = 'cpa-cas-subtab' + (state.autoSubTab === t.id ? ' active' : '');
+      b.className = 'cpa-cas-subtab' + (!state.showInlineConfig && state.autoSubTab === t.id ? ' active' : '');
       b.setAttribute('data-cpa-cas-subtab', t.id);
       b.textContent = t.label;
       b.addEventListener('click', function () {
         state.autoSubTab = t.id;
+        state.showInlineConfig = false;
         renderModalPanelInto(host);
+        if (host.parentNode && typeof host.parentNode.scrollTop === 'number') {
+          host.parentNode.scrollTop = 0;
+        }
       });
       subtabs.appendChild(b);
     });
@@ -1196,6 +1752,15 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       inlineCfg.className = 'cpa-cas-cfg-inline';
       inlineCfg.appendChild(buildConfigFormContent());
       stack.appendChild(inlineCfg);
+      host.appendChild(stack);
+      return;
+    }
+
+    if (state.configStatusText && !state.configStatusErr && state.configured) {
+      var savedHint = document.createElement('div');
+      savedHint.className = 'cpa-cas-banner ok';
+      savedHint.textContent = state.configStatusText;
+      stack.appendChild(savedHint);
     }
 
     stack.appendChild(buildProxyStatusNote());
@@ -1238,7 +1803,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     pwdIn.type = 'password';
     pwdIn.autocomplete = 'off';
     pwdIn.className = 'cpa-cas-input';
-    pwdIn.placeholder = '登录密码（不缓存）';
+    pwdIn.placeholder = '登录密码（勾选托管时本地加密保存）';
     pwdIn.value = state.singleForm.password;
     pwdIn.disabled = state.singleBusy;
     pwdIn.addEventListener('input', function (e) { state.singleForm.password = e.target.value; });
@@ -1321,6 +1886,18 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     bindSIWCLbl.appendChild(bindSIWCCb);
     bindSIWCLbl.appendChild(document.createTextNode('登录成功后自动绑定 SIWC（Sign in with ChatGPT）'));
     stack.appendChild(bindSIWCLbl);
+
+    var saveAutoLbl = document.createElement('label');
+    saveAutoLbl.className = 'cpa-cas-check';
+    var saveAutoCb = document.createElement('input');
+    saveAutoCb.type = 'checkbox';
+    saveAutoCb.checked = Boolean(state.singleForm.save_for_auto_relogin);
+    saveAutoCb.disabled = state.singleBusy;
+    saveAutoCb.setAttribute('data-cpa-cas-single-save-auto-relogin', '1');
+    saveAutoCb.addEventListener('change', function (e) { state.singleForm.save_for_auto_relogin = Boolean(e.target.checked); });
+    saveAutoLbl.appendChild(saveAutoCb);
+    saveAutoLbl.appendChild(document.createTextNode('托管账号以便掉线后自动重登（本地 AES-256-GCM 加密保存）'));
+    stack.appendChild(saveAutoLbl);
 
     if (state.singleBusy) {
       var prog = document.createElement('div');
@@ -1492,6 +2069,18 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     batchSIWCLbl.appendChild(batchSIWCCb);
     batchSIWCLbl.appendChild(document.createTextNode('每个账号登录成功后自动绑定 SIWC（Sign in with ChatGPT）'));
     stack.appendChild(batchSIWCLbl);
+
+    var batchAutoLbl = document.createElement('label');
+    batchAutoLbl.className = 'cpa-cas-check';
+    var batchAutoCb = document.createElement('input');
+    batchAutoCb.type = 'checkbox';
+    batchAutoCb.checked = Boolean(state.batchSaveForAutoRelogin);
+    batchAutoCb.disabled = state.batchRunning;
+    batchAutoCb.setAttribute('data-cpa-cas-batch-save-auto-relogin', '1');
+    batchAutoCb.addEventListener('change', function (e) { state.batchSaveForAutoRelogin = Boolean(e.target.checked); });
+    batchAutoLbl.appendChild(batchAutoCb);
+    batchAutoLbl.appendChild(document.createTextNode('批量托管账号以便掉线后自动重登（本地 AES-256-GCM 加密保存）'));
+    stack.appendChild(batchAutoLbl);
 
     if (state.batchItems.length > 0) {
       var okN = 0, runN = 0, waitN = 0, errN = 0;
@@ -1677,7 +2266,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       email: state.siwcSingleForm.email.trim(),
       password: state.siwcSingleForm.password,
       mfa_secret: state.siwcSingleForm.mfa_secret.trim(),
-      agent_name: state.siwcSingleForm.agent_name.trim()
+      agent_name: state.siwcSingleForm.agent_name.trim(),
+      save_for_auto_relogin: Boolean(state.siwcSingleForm.save_for_auto_relogin)
     };
     if (loginProxy) {
       payload.proxy_url = loginProxy;
@@ -1742,6 +2332,9 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         state.siwcSingleStatusText = 'SIWC 绑定成功';
         state.siwcSingleStatusErr = false;
         loadSIWCTargets();
+        if (state.siwcSingleForm.save_for_auto_relogin) {
+          loadAccounts();
+        }
       } else {
         state.siwcSingleStatusText = 'SIWC 绑定失败: ' + (data.error || 'unknown error');
         state.siwcSingleStatusErr = true;
@@ -1900,6 +2493,9 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     if (!hasActive && state.siwcBatchRunning) {
       state.siwcBatchRunning = false;
       loadSIWCTargets();
+      if (state.siwcBatchSaveForAutoRelogin) {
+        loadAccounts();
+      }
       renderSIWCModalPanel();
     }
   }
@@ -1916,7 +2512,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       email: item.email || '',
       password: item.password,
       mfa_secret: item.mfa_secret || '',
-      agent_name: state.siwcBatchAgentName.trim()
+      agent_name: state.siwcBatchAgentName.trim(),
+      save_for_auto_relogin: Boolean(state.siwcBatchSaveForAutoRelogin)
     };
     if (loginProxy) {
       payload.proxy_url = loginProxy;
@@ -2140,11 +2737,15 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     ].forEach(function (t) {
       var b = document.createElement('button');
       b.type = 'button';
-      b.className = 'cpa-cas-subtab' + (state.siwcSubTab === t.id ? ' active' : '');
+      b.className = 'cpa-cas-subtab' + (!state.siwcShowInlineConfig && state.siwcSubTab === t.id ? ' active' : '');
       b.textContent = t.label;
       b.addEventListener('click', function () {
         state.siwcSubTab = t.id;
+        state.siwcShowInlineConfig = false;
         renderSIWCModalPanelInto(host);
+        if (host.parentNode && typeof host.parentNode.scrollTop === 'number') {
+          host.parentNode.scrollTop = 0;
+        }
       });
       subtabs.appendChild(b);
     });
@@ -2185,6 +2786,15 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       inlineCfg.className = 'cpa-cas-cfg-inline';
       inlineCfg.appendChild(buildConfigFormContent());
       stack.appendChild(inlineCfg);
+      host.appendChild(stack);
+      return;
+    }
+
+    if (state.configStatusText && !state.configStatusErr && state.configured) {
+      var savedHint = document.createElement('div');
+      savedHint.className = 'cpa-cas-banner ok';
+      savedHint.textContent = state.configStatusText;
+      stack.appendChild(savedHint);
     }
 
     stack.appendChild(buildSIWCProxyNote());
@@ -2262,7 +2872,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     pwdIn.type = 'password';
     pwdIn.autocomplete = 'off';
     pwdIn.className = 'cpa-cas-input';
-    pwdIn.placeholder = '登录密码（不缓存）';
+    pwdIn.placeholder = '登录密码（勾选托管时本地加密保存）';
     pwdIn.value = state.siwcSingleForm.password;
     pwdIn.disabled = state.siwcSingleBusy;
     pwdIn.addEventListener('input', function (e) { state.siwcSingleForm.password = e.target.value; });
@@ -2310,6 +2920,18 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     gridOpt.appendChild(mfaWrap);
     gridOpt.appendChild(agentWrap);
     stack.appendChild(gridOpt);
+
+    var siwcAutoLbl = document.createElement('label');
+    siwcAutoLbl.className = 'cpa-cas-check';
+    var siwcAutoCb = document.createElement('input');
+    siwcAutoCb.type = 'checkbox';
+    siwcAutoCb.checked = Boolean(state.siwcSingleForm.save_for_auto_relogin);
+    siwcAutoCb.disabled = state.siwcSingleBusy;
+    siwcAutoCb.setAttribute('data-cpa-cas-siwc-single-save-auto-relogin', '1');
+    siwcAutoCb.addEventListener('change', function (e) { state.siwcSingleForm.save_for_auto_relogin = Boolean(e.target.checked); });
+    siwcAutoLbl.appendChild(siwcAutoCb);
+    siwcAutoLbl.appendChild(document.createTextNode('托管账号以便 SIWC 掉线后自动重登（本地 AES-256-GCM 加密保存）'));
+    stack.appendChild(siwcAutoLbl);
 
     if (state.siwcSingleBusy) {
       var prog = document.createElement('div');
@@ -2456,6 +3078,18 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     gridOpts.appendChild(concWrap);
     gridOpts.appendChild(agentWrap);
     stack.appendChild(gridOpts);
+
+    var siwcBatchAutoLbl = document.createElement('label');
+    siwcBatchAutoLbl.className = 'cpa-cas-check';
+    var siwcBatchAutoCb = document.createElement('input');
+    siwcBatchAutoCb.type = 'checkbox';
+    siwcBatchAutoCb.checked = Boolean(state.siwcBatchSaveForAutoRelogin);
+    siwcBatchAutoCb.disabled = state.siwcBatchRunning;
+    siwcBatchAutoCb.setAttribute('data-cpa-cas-siwc-batch-save-auto-relogin', '1');
+    siwcBatchAutoCb.addEventListener('change', function (e) { state.siwcBatchSaveForAutoRelogin = Boolean(e.target.checked); });
+    siwcBatchAutoLbl.appendChild(siwcBatchAutoCb);
+    siwcBatchAutoLbl.appendChild(document.createTextNode('批量托管账号以便 SIWC 掉线后自动重登（本地 AES-256-GCM 加密保存）'));
+    stack.appendChild(siwcBatchAutoLbl);
 
     if (state.siwcBatchItems.length > 0) {
       var okN = 0, runN = 0, waitN = 0, errN = 0;

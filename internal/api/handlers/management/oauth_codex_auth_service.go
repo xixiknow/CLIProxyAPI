@@ -45,12 +45,15 @@ var (
 )
 
 type codexAuthServiceConfigView struct {
-	BaseURL               string `json:"base_url"`
-	HasServiceToken       bool   `json:"has_service_token"`
-	ServiceTokenFile      string `json:"service_token_file"`
-	WorkspacePolicy       string `json:"workspace_policy"`
-	Configured            bool   `json:"configured"`
-	GlobalProxyConfigured bool   `json:"global_proxy_configured"`
+	BaseURL                    string `json:"base_url"`
+	HasServiceToken            bool   `json:"has_service_token"`
+	ServiceTokenFile           string `json:"service_token_file"`
+	WorkspacePolicy            string `json:"workspace_policy"`
+	AutoReloginEnabled         bool   `json:"auto_relogin_enabled"`
+	AutoReloginIntervalSeconds int    `json:"auto_relogin_interval_seconds"`
+	AutoReloginMaxConcurrency  int    `json:"auto_relogin_max_concurrency"`
+	Configured                 bool   `json:"configured"`
+	GlobalProxyConfigured      bool   `json:"global_proxy_configured"`
 }
 
 func buildCodexAuthServiceConfigView(cfg *config.Config) codexAuthServiceConfigView {
@@ -66,12 +69,15 @@ func buildCodexAuthServiceConfigView(cfg *config.Config) codexAuthServiceConfigV
 	hasToken := errToken == nil && strings.TrimSpace(resolvedToken) != ""
 	configured := baseURL != "" && hasToken
 	return codexAuthServiceConfigView{
-		BaseURL:               baseURL,
-		HasServiceToken:       hasToken,
-		ServiceTokenFile:      strings.TrimSpace(authSvcCfg.ServiceTokenFile),
-		WorkspacePolicy:       policy,
-		Configured:            configured,
-		GlobalProxyConfigured: globalProxyConfigured,
+		BaseURL:                    baseURL,
+		HasServiceToken:            hasToken,
+		ServiceTokenFile:           strings.TrimSpace(authSvcCfg.ServiceTokenFile),
+		WorkspacePolicy:            policy,
+		AutoReloginEnabled:         authSvcCfg.AutoReloginEnabled,
+		AutoReloginIntervalSeconds: int(authSvcCfg.EffectiveAutoReloginInterval().Seconds()),
+		AutoReloginMaxConcurrency:  authSvcCfg.EffectiveAutoReloginMaxConcurrency(),
+		Configured:                 configured,
+		GlobalProxyConfigured:      globalProxyConfigured,
 	}
 }
 
@@ -83,11 +89,14 @@ func (h *Handler) GetCodexAuthServiceConfig(c *gin.Context) {
 }
 
 type codexAuthServiceConfigUpdateRequest struct {
-	BaseURL           *string `json:"base_url"`
-	ServiceToken      *string `json:"service_token"`
-	ClearServiceToken bool    `json:"clear_service_token"`
-	ServiceTokenFile  *string `json:"service_token_file"`
-	WorkspacePolicy   *string `json:"workspace_policy"`
+	BaseURL                    *string `json:"base_url"`
+	ServiceToken               *string `json:"service_token"`
+	ClearServiceToken          bool    `json:"clear_service_token"`
+	ServiceTokenFile           *string `json:"service_token_file"`
+	WorkspacePolicy            *string `json:"workspace_policy"`
+	AutoReloginEnabled         *bool   `json:"auto_relogin_enabled"`
+	AutoReloginIntervalSeconds *int    `json:"auto_relogin_interval_seconds"`
+	AutoReloginMaxConcurrency  *int    `json:"auto_relogin_max_concurrency"`
 }
 
 // PutCodexAuthServiceConfig updates and persists oauth.providers.codex.auth-service settings.
@@ -143,6 +152,27 @@ func (h *Handler) PutCodexAuthServiceConfig(c *gin.Context) {
 			return
 		}
 		next.WorkspacePolicy = policy
+	}
+	if req.AutoReloginEnabled != nil {
+		next.AutoReloginEnabled = *req.AutoReloginEnabled
+	}
+	if req.AutoReloginIntervalSeconds != nil {
+		secs := *req.AutoReloginIntervalSeconds
+		if secs < 15 || secs > 3600 {
+			h.mu.Unlock()
+			c.JSON(http.StatusBadRequest, gin.H{"error": "auto_relogin_interval_seconds must be between 15 and 3600"})
+			return
+		}
+		next.AutoReloginIntervalSeconds = secs
+	}
+	if req.AutoReloginMaxConcurrency != nil {
+		conc := *req.AutoReloginMaxConcurrency
+		if conc < 1 || conc > 16 {
+			h.mu.Unlock()
+			c.JSON(http.StatusBadRequest, gin.H{"error": "auto_relogin_max_concurrency must be between 1 and 16"})
+			return
+		}
+		next.AutoReloginMaxConcurrency = conc
 	}
 
 	prev := h.cfg.Codex.AuthService
@@ -213,21 +243,22 @@ func (h *Handler) CheckCodexAuthServiceHealth(c *gin.Context) {
 }
 
 type codexAuthServiceLoginRequest struct {
-	Email             string `json:"email"`
-	Password          string `json:"password"`
-	MFASecret         string `json:"mfa_secret"`
-	WorkspacePolicy   string `json:"workspace_policy"`
-	ExpectedAccountID string `json:"expected_account_id"`
-	BindSIWC          bool   `json:"bind_siwc"`
-	AgentName         string `json:"agent_name"`
-	ProxyURL          string `json:"proxy_url"`
-	ProxyURLKebab     string `json:"proxy-url"`
-	Name              string `json:"name"`
-	TargetAuthID      string `json:"target_auth_id"`
-	AuthID            string `json:"auth_id"`
-	AuthIndex         string `json:"auth_index"`
-	Verify            bool   `json:"verify"`
-	VerifyModel       string `json:"verify_model"`
+	Email              string `json:"email"`
+	Password           string `json:"password"`
+	MFASecret          string `json:"mfa_secret"`
+	WorkspacePolicy    string `json:"workspace_policy"`
+	ExpectedAccountID  string `json:"expected_account_id"`
+	BindSIWC           bool   `json:"bind_siwc"`
+	SaveForAutoRelogin bool   `json:"save_for_auto_relogin"`
+	AgentName          string `json:"agent_name"`
+	ProxyURL           string `json:"proxy_url"`
+	ProxyURLKebab      string `json:"proxy-url"`
+	Name               string `json:"name"`
+	TargetAuthID       string `json:"target_auth_id"`
+	AuthID             string `json:"auth_id"`
+	AuthIndex          string `json:"auth_index"`
+	Verify             bool   `json:"verify"`
+	VerifyModel        string `json:"verify_model"`
 }
 
 // StartCodexAuthServiceLogin initiates an asynchronous browserless Codex OAuth login
@@ -568,11 +599,48 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 			},
 		}
 
+		saveAutoReloginProfile := func(authID string, maintainSIWC bool) {
+			if !req.SaveForAutoRelogin || strings.TrimSpace(authID) == "" {
+				return
+			}
+			m := h.ensureAuthServiceMaintainer()
+			vault, errVault := m.getVault(oauthCfg)
+			if errVault != nil {
+				log.Warnf("failed to open auto-relogin vault for %s: %v", authID, errVault)
+				return
+			}
+			pwd := req.Password
+			mfa := req.MFASecret
+			acct := tokenStorage.AccountID
+			pol := workspacePolicy
+			ag := agentName
+			px := sessionProxyURL
+			maintainCodex := true
+			enabled := true
+			if _, errUpsert := vault.Upsert(codex.AuthServiceAccountUpsert{
+				AuthID:          authID,
+				Email:           email,
+				Password:        &pwd,
+				MFASecret:       &mfa,
+				AccountID:       &acct,
+				WorkspacePolicy: &pol,
+				AgentName:       &ag,
+				ProxyURL:        &px,
+				MaintainCodex:   &maintainCodex,
+				MaintainSIWC:    &maintainSIWC,
+				Enabled:         &enabled,
+				ResetFailure:    true,
+			}); errUpsert != nil {
+				log.Warnf("failed to persist auto-relogin profile for %s: %v", authID, errUpsert)
+			}
+		}
+
 		if !req.BindSIWC {
 			savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(bgCtx, state, "codex", sessionProxyURL, record, "Failed to save authentication tokens", true)
 			if !okSaved {
 				return
 			}
+			saveAutoReloginProfile(record.ID, false)
 			log.Infof("codex auth-service login succeeded (task_id=%s account_id=%s saved=%s)", taskID, tokenStorage.AccountID, savedPath)
 			return
 		}
@@ -583,6 +651,7 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 		if !okSaved {
 			return
 		}
+		saveAutoReloginProfile(record.ID, true)
 
 		if !IsOAuthSessionPending(state, "codex") {
 			return
@@ -931,16 +1000,17 @@ func (h *Handler) executeCodexAuthServiceSIWCBind(
 }
 
 type codexAuthServiceSIWCBindRequest struct {
-	Name          string `json:"name"`
-	TargetAuthID  string `json:"target_auth_id"`
-	AuthID        string `json:"auth_id"`
-	AuthIndex     string `json:"auth_index"`
-	Email         string `json:"email"`
-	Password      string `json:"password"`
-	MFASecret     string `json:"mfa_secret"`
-	AgentName     string `json:"agent_name"`
-	ProxyURL      string `json:"proxy_url"`
-	ProxyURLKebab string `json:"proxy-url"`
+	Name               string `json:"name"`
+	TargetAuthID       string `json:"target_auth_id"`
+	AuthID             string `json:"auth_id"`
+	AuthIndex          string `json:"auth_index"`
+	Email              string `json:"email"`
+	Password           string `json:"password"`
+	MFASecret          string `json:"mfa_secret"`
+	AgentName          string `json:"agent_name"`
+	SaveForAutoRelogin bool   `json:"save_for_auto_relogin"`
+	ProxyURL           string `json:"proxy_url"`
+	ProxyURLKebab      string `json:"proxy-url"`
 }
 
 // StartCodexAuthServiceSIWCBind initiates an asynchronous browserless SIWC binding
@@ -1148,6 +1218,35 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 			detail["selected_workspace"] = callbackRes.SelectedWorkspace
 			detail["selection_reason"] = callbackRes.SelectionReason
 			detail["candidate_count"] = callbackRes.CandidateCount
+		}
+		if req.SaveForAutoRelogin {
+			m := h.ensureAuthServiceMaintainer()
+			if vault, errVault := m.getVault(oauthCfg); errVault == nil {
+				pwd := req.Password
+				mfa := req.MFASecret
+				acct := strings.TrimSpace(targetAccountID)
+				ag := agentName
+				maintainSIWC := true
+				enabled := true
+				upsertIn := codex.AuthServiceAccountUpsert{
+					AuthID:       targetID,
+					Email:        email,
+					Password:     &pwd,
+					MFASecret:    &mfa,
+					AccountID:    &acct,
+					AgentName:    &ag,
+					MaintainSIWC: &maintainSIWC,
+					Enabled:      &enabled,
+					ResetFailure: true,
+				}
+				if sessionProxyURL != "" {
+					px := sessionProxyURL
+					upsertIn.ProxyURL = &px
+				}
+				if _, errUpsert := vault.Upsert(upsertIn); errUpsert != nil {
+					log.Warnf("failed to persist auto-relogin SIWC profile for %s: %v", targetID, errUpsert)
+				}
+			}
 		}
 		oauthSessions.MergeDetail(state, detail)
 		CompleteOAuthSessionWithAuth(state, targetID)
