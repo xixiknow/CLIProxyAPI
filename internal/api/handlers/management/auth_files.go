@@ -941,13 +941,16 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 				entry["active_hours_next_start"] = nextStart.UTC().Format(time.RFC3339)
 			}
 		}
+		var codexSnap *coreauth.CodexQuotaSnapshot
 		if h.authManager != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 			if snap := h.authManager.CodexQuotaSnapshot(auth.ID); snap != nil {
+				codexSnap = snap
 				entry["codex_quota"] = snap
 			}
 		}
 		if ledger := usageledger.Global(); ledger != nil {
-			if summary := ledger.SummaryForAuth(auth.ID, auth.Index, time.Now()); summary != nil {
+			has5H, anchor5H := authFiveHourQuotaAnchor(auth, codexSnap)
+			if summary := ledger.SummaryForAuthWithOptions(auth.ID, auth.Index, time.Now(), anchor5H, has5H); summary != nil {
 				entry["usage_summary"] = summary
 			}
 		}
@@ -1211,6 +1214,73 @@ func sanitizeProxyLabel(raw string) string {
 		return parsed.Scheme + "://" + parsed.Host
 	}
 	return parsed.Host
+}
+
+func authFiveHourQuotaAnchor(auth *coreauth.Auth, codexSnap *coreauth.CodexQuotaSnapshot) (bool, time.Time) {
+	if auth == nil {
+		return false, time.Time{}
+	}
+	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	has5H := provider == "codex" || provider == "claude" || provider == "anthropic"
+	if codexSnap != nil && codexSnap.Primary != nil {
+		if codexSnap.Primary.WindowMinutes == nil || *codexSnap.Primary.WindowMinutes <= 480 {
+			has5H = true
+			if ts, ok := parseQuotaResetTimestamp(codexSnap.Primary.ResetAt); ok {
+				return true, ts
+			}
+		}
+	}
+	if auth.Metadata != nil {
+		if rawSignals, ok := auth.Metadata["quota_signals"].(map[string]any); ok {
+			for k, v := range rawSignals {
+				lk := strings.ToLower(strings.TrimSpace(k))
+				if lk == "x-codex-primary-reset-at" || lk == "anthropic-ratelimit-unified-5h-reset" {
+					has5H = true
+					if ts, okTS := parseQuotaResetTimestamp(v); okTS {
+						return true, ts
+					}
+				}
+			}
+		}
+	}
+	return has5H, time.Time{}
+}
+
+func parseQuotaResetTimestamp(raw any) (time.Time, bool) {
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return time.Time{}, false
+		}
+		if ts, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return ts.UTC(), true
+		}
+		if ts, err := time.Parse(time.RFC3339, s); err == nil {
+			return ts.UTC(), true
+		}
+		if sec, err := strconv.ParseInt(s, 10, 64); err == nil && sec > 0 {
+			if sec >= 1_000_000_000_000 {
+				return time.UnixMilli(sec).UTC(), true
+			}
+			return time.Unix(sec, 0).UTC(), true
+		}
+	case float64:
+		if v > 0 {
+			if v >= 1e12 {
+				return time.UnixMilli(int64(v)).UTC(), true
+			}
+			return time.Unix(int64(v), 0).UTC(), true
+		}
+	case int64:
+		if v > 0 {
+			if v >= 1_000_000_000_000 {
+				return time.UnixMilli(v).UTC(), true
+			}
+			return time.Unix(v, 0).UTC(), true
+		}
+	}
+	return time.Time{}, false
 }
 
 func authEmail(auth *coreauth.Auth) string {

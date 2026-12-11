@@ -135,3 +135,59 @@ func TestLedgerPricingOverride(t *testing.T) {
 		t.Fatalf("Today.CostUSD = %f, want 20.0", sum.Today.CostUSD)
 	}
 }
+
+func TestLedgerFiveHourWindowSeriesAnchored(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 6, 15, 14, 30, 0, 0, time.UTC)
+	// Anchor 5H reset at 17:00 UTC => current 5H slot is [12:00, 17:00), previous is [07:00, 12:00), before that [02:00, 07:00).
+	anchor := time.Date(2026, 6, 15, 17, 0, 0, 0, time.UTC)
+
+	l := newWithClock(DefaultFilePath(dir), map[string]config.ModelPriceConfig{
+		"gpt-5": {InputPerMillion: 2.0, OutputPerMillion: 8.0},
+	}, func() time.Time { return now })
+
+	// Current 5H slot [12:00, 17:00): $2.00
+	l.HandleUsage(context.Background(), coreusage.Record{
+		AuthID:      "codex-5h.json",
+		Model:       "gpt-5",
+		RequestedAt: time.Date(2026, 6, 15, 13, 15, 0, 0, time.UTC),
+		Detail:      coreusage.Detail{InputTokens: 1_000_000, TotalTokens: 1_000_000},
+	})
+	// Previous 5H slot [07:00, 12:00): $8.00
+	l.HandleUsage(context.Background(), coreusage.Record{
+		AuthID:      "codex-5h.json",
+		Model:       "gpt-5",
+		RequestedAt: time.Date(2026, 6, 15, 9, 10, 0, 0, time.UTC),
+		Detail:      coreusage.Detail{OutputTokens: 1_000_000, TotalTokens: 1_000_000},
+	})
+	// Two slots ago [02:00, 07:00): $4.00
+	l.HandleUsage(context.Background(), coreusage.Record{
+		AuthID:      "codex-5h.json",
+		Model:       "gpt-5",
+		RequestedAt: time.Date(2026, 6, 15, 4, 0, 0, 0, time.UTC),
+		Detail:      coreusage.Detail{InputTokens: 2_000_000, TotalTokens: 2_000_000},
+	})
+
+	sum := l.SummaryForAuthWithOptions("codex-5h.json", "", now, anchor, true)
+	if sum == nil {
+		t.Fatal("expected non-nil summary")
+	}
+	if !sum.FiveHourAnchored {
+		t.Fatal("expected FiveHourAnchored = true")
+	}
+	if math.Abs(sum.Window5H.CostUSD-2.0) > 1e-6 {
+		t.Fatalf("Window5H.CostUSD = %f, want 2.0", sum.Window5H.CostUSD)
+	}
+	if len(sum.FiveHourWindows) != 3 {
+		t.Fatalf("len(FiveHourWindows) = %d, want 3 (%+v)", len(sum.FiveHourWindows), sum.FiveHourWindows)
+	}
+	if !sum.FiveHourWindows[0].Current || math.Abs(sum.FiveHourWindows[0].CostUSD-2.0) > 1e-6 {
+		t.Fatalf("slot[0] = %+v, want Current=true CostUSD=2.0", sum.FiveHourWindows[0])
+	}
+	if math.Abs(sum.FiveHourWindows[1].CostUSD-8.0) > 1e-6 {
+		t.Fatalf("slot[1] = %+v, want CostUSD=8.0", sum.FiveHourWindows[1])
+	}
+	if math.Abs(sum.FiveHourWindows[2].CostUSD-4.0) > 1e-6 {
+		t.Fatalf("slot[2] = %+v, want CostUSD=4.0", sum.FiveHourWindows[2])
+	}
+}

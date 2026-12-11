@@ -78,14 +78,29 @@ type ErrorBreakdown struct {
 	Status5xx int64 `json:"status_5xx"`
 }
 
+// FiveHourWindowSummary captures usage and USD spend for a single 5-hour quota window.
+type FiveHourWindowSummary struct {
+	StartAt        string  `json:"start_at"`
+	EndAt          string  `json:"end_at"`
+	Requests       int64   `json:"requests"`
+	Success        int64   `json:"success"`
+	Failed         int64   `json:"failed"`
+	TotalTokens    int64   `json:"total_tokens"`
+	CostUSD        float64 `json:"cost_usd"`
+	CostPerRequest float64 `json:"cost_per_request,omitempty"`
+	Current        bool    `json:"current,omitempty"`
+}
+
 // AccountUsageSummary is attached to each credential in /v8/management/credentials.
 type AccountUsageSummary struct {
-	Today        WindowUsageSummary `json:"today"`
-	Window5H     WindowUsageSummary `json:"window_5h"`
-	Window7D     WindowUsageSummary `json:"window_7d"`
-	Lifetime     WindowUsageSummary `json:"lifetime"`
-	CacheHitRate *float64           `json:"cache_hit_rate,omitempty"`
-	ErrorCounts  ErrorBreakdown     `json:"error_counts"`
+	Today            WindowUsageSummary      `json:"today"`
+	Window5H         WindowUsageSummary      `json:"window_5h"`
+	Window7D         WindowUsageSummary      `json:"window_7d"`
+	Lifetime         WindowUsageSummary      `json:"lifetime"`
+	FiveHourWindows  []FiveHourWindowSummary `json:"five_hour_windows,omitempty"`
+	FiveHourAnchored bool                    `json:"five_hour_anchored,omitempty"`
+	CacheHitRate     *float64                `json:"cache_hit_rate,omitempty"`
+	ErrorCounts      ErrorBreakdown          `json:"error_counts"`
 }
 
 type persistedLedgerFile struct {
@@ -248,6 +263,12 @@ func (l *Ledger) HandleUsage(_ context.Context, record coreusage.Record) {
 
 // SummaryForAuth aggregates today, 5h, 7d, and lifetime metrics for authID (falling back to authIndex).
 func (l *Ledger) SummaryForAuth(authID, authIndex string, now time.Time) *AccountUsageSummary {
+	return l.SummaryForAuthWithOptions(authID, authIndex, now, time.Time{}, false)
+}
+
+// SummaryForAuthWithOptions aggregates usage metrics and, when includeFiveHourSeries is true,
+// computes per-5H-window spend buckets aligned to fiveHourAnchor (when non-zero) or rolling 5H blocks.
+func (l *Ledger) SummaryForAuthWithOptions(authID, authIndex string, now time.Time, fiveHourAnchor time.Time, includeFiveHourSeries bool) *AccountUsageSummary {
 	if l == nil {
 		return nil
 	}
@@ -268,10 +289,11 @@ func (l *Ledger) SummaryForAuth(authID, authIndex string, now time.Time) *Accoun
 	copy(buckets, acc.Buckets)
 	l.mu.RUnlock()
 
+	nowUTC := now.UTC()
 	localNow := now
 	startOfDay := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), 0, 0, 0, 0, localNow.Location()).UTC().Unix()
-	start5H := now.UTC().Truncate(time.Hour).Add(-4 * time.Hour).Unix()
-	start7D := now.UTC().Truncate(time.Hour).Add(-(retentionHours - 1) * time.Hour).Unix()
+	start5H := nowUTC.Truncate(time.Hour).Add(-4 * time.Hour).Unix()
+	start7D := nowUTC.Truncate(time.Hour).Add(-(retentionHours - 1) * time.Hour).Unix()
 
 	var today, w5h, w7d WindowUsageSummary
 	for _, b := range buckets {
@@ -288,6 +310,71 @@ func (l *Ledger) SummaryForAuth(authID, authIndex string, now time.Time) *Accoun
 	finalizeWindow(&today)
 	finalizeWindow(&w5h)
 	finalizeWindow(&w7d)
+
+	var fiveHourWindows []FiveHourWindowSummary
+	anchored := false
+	if includeFiveHourSeries {
+		const (
+			slotDuration = 5 * time.Hour
+			maxSlots     = 34 // covers 170h (>= 7d retention)
+			maxReturned  = 16
+		)
+		var curEnd time.Time
+		if !fiveHourAnchor.IsZero() {
+			anchored = true
+			curEnd = fiveHourAnchor.UTC()
+			for !curEnd.After(nowUTC) {
+				curEnd = curEnd.Add(slotDuration)
+			}
+			for curEnd.Add(-slotDuration).After(nowUTC) {
+				curEnd = curEnd.Add(-slotDuration)
+			}
+		} else {
+			curEnd = nowUTC.Truncate(time.Hour).Add(time.Hour)
+		}
+
+		slotAggs := make([]WindowUsageSummary, maxSlots)
+		for _, b := range buckets {
+			if b.HourUnix < start7D {
+				continue
+			}
+			mid := time.Unix(b.HourUnix, 0).UTC().Add(30 * time.Minute)
+			diffSec := curEnd.Sub(mid).Seconds()
+			if diffSec < 0 {
+				continue
+			}
+			idx := int(math.Floor(diffSec / slotDuration.Seconds()))
+			if idx >= 0 && idx < maxSlots {
+				addBucket(&slotAggs[idx], b)
+			}
+		}
+		for i := range slotAggs {
+			finalizeWindow(&slotAggs[i])
+		}
+		if anchored {
+			w5h = slotAggs[0]
+		}
+		fiveHourWindows = make([]FiveHourWindowSummary, 0, maxReturned)
+		for i := 0; i < maxSlots && len(fiveHourWindows) < maxReturned; i++ {
+			agg := slotAggs[i]
+			if i > 0 && agg.Requests == 0 {
+				continue
+			}
+			slotEnd := curEnd.Add(-time.Duration(i) * slotDuration)
+			slotStart := slotEnd.Add(-slotDuration)
+			fiveHourWindows = append(fiveHourWindows, FiveHourWindowSummary{
+				StartAt:        slotStart.Format(time.RFC3339),
+				EndAt:          slotEnd.Format(time.RFC3339),
+				Requests:       agg.Requests,
+				Success:        agg.Success,
+				Failed:         agg.Failed,
+				TotalTokens:    agg.TotalTokens,
+				CostUSD:        agg.CostUSD,
+				CostPerRequest: agg.CostPerRequest,
+				Current:        i == 0,
+			})
+		}
+	}
 
 	lifetime := WindowUsageSummary{
 		Requests:    cp.LifetimeRequests,
@@ -306,11 +393,13 @@ func (l *Ledger) SummaryForAuth(authID, authIndex string, now time.Time) *Accoun
 	}
 
 	return &AccountUsageSummary{
-		Today:        today,
-		Window5H:     w5h,
-		Window7D:     w7d,
-		Lifetime:     lifetime,
-		CacheHitRate: cacheHitRate,
+		Today:            today,
+		Window5H:         w5h,
+		Window7D:         w7d,
+		Lifetime:         lifetime,
+		FiveHourWindows:  fiveHourWindows,
+		FiveHourAnchored: anchored,
+		CacheHitRate:     cacheHitRate,
 		ErrorCounts: ErrorBreakdown{
 			Status429: cp.Status429,
 			Status401: cp.Status401,

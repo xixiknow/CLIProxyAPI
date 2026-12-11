@@ -404,6 +404,11 @@ func (m authTabModel) renderDetail(f map[string]any) string {
 		if today, ok := us["today"].(map[string]any); ok && today != nil {
 			parts = append(parts, fmt.Sprintf("today=%.0f req $%.2f", getFloat(today, "requests"), getFloat(today, "cost_usd")))
 		}
+		if w5, ok := us["window_5h"].(map[string]any); ok && w5 != nil {
+			if _, hasSeries := us["five_hour_windows"]; hasSeries || getFloat(w5, "requests") > 0 {
+				parts = append(parts, fmt.Sprintf("5h=$%.2f", getFloat(w5, "cost_usd")))
+			}
+		}
 		if w7, ok := us["window_7d"].(map[string]any); ok && w7 != nil {
 			parts = append(parts, fmt.Sprintf("7d=$%.2f", getFloat(w7, "cost_usd")))
 		}

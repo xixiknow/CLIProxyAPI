@@ -1506,19 +1506,172 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     });
   }
 
+  var RELOGIN_STAGE_LABELS = {
+    queued: '排队中',
+    submitting: '提交任务',
+    initializing_session: '初始化会话',
+    authorizing: '初始化 OAuth 授权',
+    identifying: '提交账号邮箱',
+    verifying_password: '验证账号密码',
+    issuing_mfa: '发起 MFA 校验',
+    verifying_mfa: '验证 TOTP 动态码',
+    selecting_workspace: '自动选择工作区',
+    granting_consent: '确认动态 Agent 授权 (SIWC)',
+    capturing_callback: '捕获 OAuth 回调',
+    exchanging_token: '换取正式 Token',
+    verifying_identity: 'OIDC/JWKS 验签核对',
+    saving_credential: '保存凭据并加载',
+    binding_siwc: '写入 SIWC 绑定',
+    siwc_authorizing: 'SIWC：初始化授权',
+    siwc_verifying_password: 'SIWC：验证密码',
+    siwc_verifying_mfa: 'SIWC：验证 TOTP',
+    siwc_granting_consent: 'SIWC：确认 Agent 授权',
+    siwc_exchanging_token: 'SIWC：换取 Token',
+    siwc_binding_siwc: 'SIWC：写入绑定'
+  };
+
+  var reloginPollTimer = null;
+  function stopReloginPoll() {
+    if (reloginPollTimer) {
+      clearTimeout(reloginPollTimer);
+      reloginPollTimer = null;
+    }
+  }
+
+  function closeModal() {
+    stopReloginPoll();
+    state.modal = null;
+    renderModal();
+  }
+
+  function hasFiveHourQuota(f) {
+    if (!f) return false;
+    var p = normalizeProvider(f.type || f.provider);
+    if (p === 'codex' || p === 'claude') return true;
+    if (f.usage_summary && Array.isArray(f.usage_summary.five_hour_windows) && f.usage_summary.five_hour_windows.length > 0) return true;
+    return false;
+  }
+
+  function formatFiveHourRange(startRaw, endRaw) {
+    var sMs = parseTimestampMs(startRaw);
+    var eMs = parseTimestampMs(endRaw);
+    if (!sMs || !eMs) return '5H';
+    var sd = new Date(sMs);
+    var ed = new Date(eMs);
+    var pad = function (n) { return String(n).padStart(2, '0'); };
+    var sDate = pad(sd.getMonth() + 1) + '-' + pad(sd.getDate());
+    var sTime = pad(sd.getHours()) + ':' + pad(sd.getMinutes());
+    var eTime = pad(ed.getHours()) + ':' + pad(ed.getMinutes());
+    return sDate + ' ' + sTime + '–' + eTime;
+  }
+
   function startReloginFlow(f) {
     if (!f) return;
+    stopReloginPoll();
     var prov = normalizeProvider(f.oauth_provider || f.type || f.provider);
     if (prov === 'anthropic') prov = 'claude';
+    var isCodex = prov === 'codex';
+    var defaultEmail = typeof f.email === 'string' ? f.email.trim() : '';
+    var expectedAcct = (f.id_token && f.id_token.chatgpt_account_id) ? String(f.id_token.chatgpt_account_id) : '';
     state.modal = {
       type: 'relogin',
       file: f,
-      loading: true,
-      url: '',
-      error: ''
+      prov: prov,
+      isCodex: isCodex,
+      mode: isCodex ? 'auto' : 'browser',
+      authSvcLoading: isCodex,
+      authSvcConfigured: false,
+      vaultProfile: null,
+      vaultMode: 'auto',
+      vaultBusy: false,
+      vaultMsg: '',
+      vaultErr: false,
+      autoForm: {
+        email: defaultEmail,
+        password: '',
+        mfa_secret: '',
+        workspace_policy: 'auto',
+        expected_account_id: expectedAcct,
+        bind_siwc: Boolean(f.siwc_bound || f.use_siwc),
+        save_for_auto_relogin: true,
+        proxy_url: ''
+      },
+      autoBusy: false,
+      autoState: '',
+      autoStage: '',
+      autoMsg: '',
+      autoErr: false,
+      browserLoading: false,
+      browserUrl: '',
+      browserState: '',
+      browserUserCode: '',
+      browserCallbackUrl: '',
+      browserSubmitting: false,
+      browserMsg: '',
+      browserErr: false
     };
     renderModal();
-    var q = 'provider=' + encodeURIComponent(prov) + '&is_webui=true&name=' + encodeURIComponent(f.name || '');
+
+    if (!isCodex) {
+      loadBrowserReloginURL();
+      return;
+    }
+
+    var targetModal = state.modal;
+    Promise.all([
+      rawFetch('/v8/management/oauth/codex-auth-service/config', {
+        method: 'GET',
+        headers: { Accept: 'application/json' }
+      }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; }),
+      rawFetch('/v8/management/oauth/codex-auth-service/accounts', {
+        method: 'GET',
+        headers: { Accept: 'application/json' }
+      }).then(function (r) { return r.ok ? r.json() : null; }).catch(function () { return null; })
+    ]).then(function (pair) {
+      if (state.modal !== targetModal) return;
+      var cfg = pair[0];
+      var accData = pair[1];
+      targetModal.authSvcLoading = false;
+      targetModal.authSvcConfigured = Boolean(cfg && cfg.configured);
+      if (cfg && cfg.workspace_policy) {
+        targetModal.autoForm.workspace_policy = cfg.workspace_policy;
+      }
+      var profiles = accData && Array.isArray(accData.accounts) ? accData.accounts : [];
+      var matched = null;
+      for (var i = 0; i < profiles.length; i++) {
+        var p = profiles[i];
+        if (p && (p.auth_id === f.name || p.auth_id === f.id)) {
+          matched = p;
+          break;
+        }
+      }
+      targetModal.vaultProfile = matched;
+      if (targetModal.authSvcConfigured && matched) {
+        targetModal.mode = 'vault';
+      } else if (targetModal.authSvcConfigured) {
+        targetModal.mode = 'auto';
+      } else {
+        targetModal.mode = 'browser';
+        loadBrowserReloginURL();
+      }
+      renderModal();
+    });
+  }
+
+  function loadBrowserReloginURL() {
+    if (!state.modal || state.modal.type !== 'relogin' || state.modal.browserLoading) return;
+    stopReloginPoll();
+    var m = state.modal;
+    var f = m.file;
+    m.browserLoading = true;
+    m.browserUrl = '';
+    m.browserState = '';
+    m.browserUserCode = '';
+    m.browserMsg = '';
+    m.browserErr = false;
+    renderModal();
+
+    var q = 'provider=' + encodeURIComponent(m.prov) + '&is_webui=true&name=' + encodeURIComponent(f.name || '');
     if (f.auth_index) q += '&auth_index=' + encodeURIComponent(f.auth_index);
     rawFetch('/v8/management/oauth/auth-url?' + q, {
       method: 'GET',
@@ -1527,17 +1680,314 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (!resp.ok) return resp.text().then(function (t) { throw new Error(t || ('HTTP ' + resp.status)); });
       return resp.json();
     }).then(function (data) {
-      if (!state.modal || state.modal.type !== 'relogin') return;
-      state.modal.loading = false;
-      state.modal.url = (data && (data.url || data.auth_url)) || '';
-      if (!state.modal.url) state.modal.error = '未获取到 OAuth 授权链接';
+      if (state.modal !== m) return;
+      m.browserLoading = false;
+      m.browserUrl = (data && (data.url || data.auth_url)) || '';
+      m.browserState = (data && data.state) || '';
+      m.browserUserCode = (data && (data.user_code || data.userCode)) || '';
+      if (!m.browserUrl) {
+        m.browserMsg = '未获取到 OAuth 授权链接';
+        m.browserErr = true;
+      } else if (m.browserState) {
+        m.browserMsg = '等待完成浏览器授权或粘贴回调 URL...';
+        scheduleReloginOAuthPoll('browser', m.browserState);
+      }
       renderModal();
     }).catch(function (err) {
-      if (!state.modal || state.modal.type !== 'relogin') return;
-      state.modal.loading = false;
-      state.modal.error = err && err.message ? err.message : '发起重登失败';
+      if (state.modal !== m) return;
+      m.browserLoading = false;
+      m.browserMsg = err && err.message ? err.message : '发起重登失败';
+      m.browserErr = true;
       renderModal();
     });
+  }
+
+  function submitBrowserReloginCallback() {
+    if (!state.modal || state.modal.type !== 'relogin' || state.modal.browserSubmitting) return;
+    var m = state.modal;
+    var raw = String(m.browserCallbackUrl || '').trim();
+    if (!raw) {
+      m.browserMsg = '请先粘贴浏览器授权完成后的回调 URL';
+      m.browserErr = true;
+      renderModal();
+      return;
+    }
+    m.browserSubmitting = true;
+    m.browserMsg = '正在提交回调并换取凭据...';
+    m.browserErr = false;
+    renderModal();
+    rawFetch('/v8/management/oauth/callback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        provider: m.prov,
+        state: m.browserState || '',
+        redirect_url: raw
+      })
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        return data;
+      });
+    }).then(function () {
+      if (state.modal !== m) return;
+      m.browserSubmitting = false;
+      m.browserCallbackUrl = '';
+      m.browserMsg = '回调已提交，正在确认凭据恢复...';
+      m.browserErr = false;
+      renderModal();
+      if (m.browserState) {
+        scheduleReloginOAuthPoll('browser', m.browserState);
+      } else {
+        state.dirtyForCardSync = true;
+        addToast('已提交重登回调', 'success');
+        fetchCredentials(true);
+      }
+    }).catch(function (err) {
+      if (state.modal !== m) return;
+      m.browserSubmitting = false;
+      m.browserMsg = '提交回调失败: ' + (err && err.message ? err.message : err);
+      m.browserErr = true;
+      renderModal();
+    });
+  }
+
+  function startAutoRelogin() {
+    if (!state.modal || state.modal.type !== 'relogin' || state.modal.autoBusy) return;
+    var m = state.modal;
+    var f = m.file;
+    var email = String(m.autoForm.email || '').trim();
+    var password = String(m.autoForm.password || '');
+    if (!email || !password) {
+      m.autoMsg = '请填写账号邮箱和密码';
+      m.autoErr = true;
+      renderModal();
+      return;
+    }
+    stopReloginPoll();
+    m.autoBusy = true;
+    m.autoState = '';
+    m.autoStage = 'submitting';
+    m.autoMsg = '正在提交自动重登任务...';
+    m.autoErr = false;
+    renderModal();
+
+    var payload = {
+      name: f.name,
+      email: email,
+      password: password,
+      mfa_secret: String(m.autoForm.mfa_secret || '').trim(),
+      workspace_policy: m.autoForm.workspace_policy || 'auto',
+      expected_account_id: String(m.autoForm.expected_account_id || '').trim(),
+      bind_siwc: Boolean(m.autoForm.bind_siwc),
+      save_for_auto_relogin: Boolean(m.autoForm.save_for_auto_relogin)
+    };
+    if (f.auth_index) payload.auth_index = f.auth_index;
+    var pUrl = String(m.autoForm.proxy_url || '').trim();
+    if (pUrl) payload.proxy_url = pUrl;
+
+    rawFetch('/v8/management/oauth/codex-auth-service/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        return data;
+      });
+    }).then(function (data) {
+      if (state.modal !== m) return;
+      m.autoState = data.state || '';
+      m.autoStage = data.stage || 'authorizing';
+      m.autoMsg = '自动重登进行中...';
+      m.autoErr = false;
+      renderModal();
+      if (m.autoState) {
+        scheduleReloginOAuthPoll('auto', m.autoState);
+      }
+    }).catch(function (err) {
+      if (state.modal !== m) return;
+      m.autoBusy = false;
+      m.autoStage = '';
+      m.autoMsg = '启动失败: ' + (err && err.message ? err.message : err);
+      m.autoErr = true;
+      renderModal();
+    });
+  }
+
+  function cancelAutoRelogin() {
+    if (!state.modal || state.modal.type !== 'relogin' || !state.modal.autoState) return;
+    var m = state.modal;
+    var st = m.autoState;
+    stopReloginPoll();
+    m.autoBusy = false;
+    m.autoState = '';
+    m.autoStage = '';
+    m.autoMsg = '已取消自动重登任务';
+    m.autoErr = false;
+    renderModal();
+    rawFetch('/v8/management/oauth/session?state=' + encodeURIComponent(st), {
+      method: 'DELETE',
+      headers: { Accept: 'application/json' }
+    }).catch(function () {});
+  }
+
+  function scheduleReloginOAuthPoll(kind, activeState) {
+    stopReloginPoll();
+    reloginPollTimer = setTimeout(function () {
+      pollReloginOAuthStatus(kind, activeState);
+    }, 1200);
+  }
+
+  function pollReloginOAuthStatus(kind, activeState) {
+    if (!state.modal || state.modal.type !== 'relogin') return;
+    var m = state.modal;
+    if (kind === 'auto' && (!m.autoBusy || m.autoState !== activeState)) return;
+    if (kind === 'browser' && m.browserState !== activeState) return;
+    rawFetch('/v8/management/oauth/status?state=' + encodeURIComponent(activeState), {
+      method: 'GET',
+      headers: { Accept: 'application/json' }
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (state.modal !== m) return;
+      if (kind === 'auto') {
+        if (data.stage) m.autoStage = data.stage;
+        if (data.status === 'wait') {
+          renderModal();
+          scheduleReloginOAuthPoll('auto', activeState);
+          return;
+        }
+        stopReloginPoll();
+        m.autoBusy = false;
+        if (data.status === 'ok') {
+          m.autoForm.password = '';
+          m.autoForm.mfa_secret = '';
+          m.autoMsg = '自动重登成功，凭据已恢复并刷新';
+          m.autoErr = false;
+          state.dirtyForCardSync = true;
+          addToast(getPrimaryIdentity(m.file).primary + ' 自动重登成功', 'success');
+          fetchCredentials(true);
+        } else {
+          m.autoMsg = '自动重登失败: ' + (data.error || 'unknown error');
+          m.autoErr = true;
+        }
+        renderModal();
+      } else {
+        if (data.status === 'wait') {
+          scheduleReloginOAuthPoll('browser', activeState);
+          return;
+        }
+        stopReloginPoll();
+        if (data.status === 'ok') {
+          m.browserMsg = '浏览器 OAuth 重登成功，凭据已恢复';
+          m.browserErr = false;
+          state.dirtyForCardSync = true;
+          addToast(getPrimaryIdentity(m.file).primary + ' 重登成功', 'success');
+          fetchCredentials(true);
+        } else {
+          m.browserMsg = '重登失败: ' + (data.error || 'unknown error');
+          m.browserErr = true;
+        }
+        renderModal();
+      }
+    }).catch(function (err) {
+      if (state.modal !== m) return;
+      stopReloginPoll();
+      if (kind === 'auto') {
+        m.autoBusy = false;
+        m.autoMsg = '轮询状态失败: ' + (err && err.message ? err.message : err);
+        m.autoErr = true;
+      } else {
+        m.browserMsg = '轮询状态失败: ' + (err && err.message ? err.message : err);
+        m.browserErr = true;
+      }
+      renderModal();
+    });
+  }
+
+  function triggerVaultRelogin() {
+    if (!state.modal || state.modal.type !== 'relogin' || state.modal.vaultBusy) return;
+    var m = state.modal;
+    var f = m.file;
+    stopReloginPoll();
+    m.vaultBusy = true;
+    m.vaultMsg = '正在触发托管保险库一键重登...';
+    m.vaultErr = false;
+    renderModal();
+
+    rawFetch('/v8/management/oauth/codex-auth-service/accounts/relogin', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({
+        auth_id: f.name,
+        name: f.name,
+        mode: m.vaultMode || 'auto'
+      })
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        return data;
+      });
+    }).then(function () {
+      if (state.modal !== m) return;
+      m.vaultMsg = '已触发托管重登，等待后台完成...';
+      m.vaultErr = false;
+      renderModal();
+      pollVaultReloginStatus(m, 0);
+    }).catch(function (err) {
+      if (state.modal !== m) return;
+      m.vaultBusy = false;
+      m.vaultMsg = '触发失败: ' + (err && err.message ? err.message : err);
+      m.vaultErr = true;
+      renderModal();
+    });
+  }
+
+  function pollVaultReloginStatus(m, attempt) {
+    stopReloginPoll();
+    reloginPollTimer = setTimeout(function () {
+      if (state.modal !== m || !m.vaultBusy) return;
+      rawFetch('/v8/management/oauth/codex-auth-service/accounts', {
+        method: 'GET',
+        headers: { Accept: 'application/json' }
+      }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
+        if (state.modal !== m) return;
+        var list = data && Array.isArray(data.accounts) ? data.accounts : [];
+        var found = null;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i] && (list[i].auth_id === m.file.name || list[i].auth_id === m.file.id)) {
+            found = list[i];
+            break;
+          }
+        }
+        if (found) m.vaultProfile = found;
+        if (found && found.in_flight && attempt < 45) {
+          m.vaultMsg = '托管重登执行中 (' + (attempt + 1) + ')...';
+          renderModal();
+          pollVaultReloginStatus(m, attempt + 1);
+          return;
+        }
+        m.vaultBusy = false;
+        state.dirtyForCardSync = true;
+        if (found && found.last_error) {
+          m.vaultMsg = '托管重登结束，最近报错: ' + found.last_error;
+          m.vaultErr = true;
+        } else {
+          m.vaultMsg = '托管重登已完成，正在刷新凭据列表';
+          m.vaultErr = false;
+          addToast(getPrimaryIdentity(m.file).primary + ' 托管重登已完成', 'success');
+        }
+        fetchCredentials(true);
+        renderModal();
+      }).catch(function () {
+        if (state.modal !== m) return;
+        m.vaultBusy = false;
+        m.vaultMsg = '已触发后台托管重登，可稍后刷新列表确认结果';
+        renderModal();
+      });
+    }, 2000);
   }
 
   function findFileByName(name) {
@@ -1666,6 +2116,12 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       list.sort(function (a, b) {
         var va = a.usage_summary && a.usage_summary.today ? Number(a.usage_summary.today.requests || 0) : 0;
         var vb = b.usage_summary && b.usage_summary.today ? Number(b.usage_summary.today.requests || 0) : 0;
+        return va !== vb ? (vb - va) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'spend5h') {
+      list.sort(function (a, b) {
+        var va = a.usage_summary && a.usage_summary.window_5h ? Number(a.usage_summary.window_5h.cost_usd || 0) : 0;
+        var vb = b.usage_summary && b.usage_summary.window_5h ? Number(b.usage_summary.window_5h.cost_usd || 0) : 0;
         return va !== vb ? (vb - va) * dir : cmpName(a, b);
       });
     } else if (state.sortKey === 'spend') {
@@ -1816,6 +2272,17 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '.cpa-afl-usage-tbl{width:100%;border-collapse:collapse;font-size:11.5px;}',
       '.cpa-afl-usage-tbl th,.cpa-afl-usage-tbl td{padding:3px 4px;border-bottom:1px solid var(--border-color,#e0dcd2);text-align:right;}',
       '.cpa-afl-usage-tbl th:first-child,.cpa-afl-usage-tbl td:first-child{text-align:left;color:var(--text-tertiary,#6a6970);}',
+      '.cpa-afl-5h-list{display:flex;flex-direction:column;gap:4px;max-height:132px;overflow-y:auto;padding-right:2px;}',
+      '.cpa-afl-5h-row{display:grid;grid-template-columns:108px 1fr auto;align-items:center;gap:6px;font-size:11px;padding:3px 6px;border-radius:6px;background:var(--bg-secondary,#efece5);}',
+      '.cpa-afl-5h-bar-bg{height:5px;border-radius:9999px;background:var(--bg-tertiary,#e9e6de);overflow:hidden;}',
+      '.cpa-afl-5h-bar-fill{height:100%;border-radius:9999px;background:var(--primary-color,#0e3f66);}',
+      '.cpa-afl-seg{display:flex;gap:4px;padding:3px;border-radius:10px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);}',
+      '.cpa-afl-seg-btn{flex:1;border:0;background:transparent;color:var(--text-secondary,#4d4c52);padding:6px 8px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;white-space:nowrap;}',
+      '.cpa-afl-seg-btn.active{background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);box-shadow:0 1px 2px rgba(0,0,0,.08);}',
+      '.cpa-afl-notice{padding:8px 10px;border-radius:8px;font-size:12px;line-height:1.45;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-primary,#16161a);}',
+      '.cpa-afl-notice.ok{border-color:var(--success-badge-border,#1b7d5252);background:var(--success-badge-bg,#1b7d521a);color:var(--success-badge-text,#165f3f);}',
+      '.cpa-afl-notice.warn{border-color:var(--warning-border,#b4530952);background:var(--warning-bg,#b453091a);color:var(--warning-text,#8a4005);}',
+      '.cpa-afl-notice.err{border-color:var(--failure-badge-border,#c43a2c52);background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);}',
       '.cpa-afl-exp-banner{padding:8px 10px;border-radius:8px;border:1px solid var(--failure-badge-border,#c43a2c52);background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;}',
       '.cpa-afl-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);border-radius:0 0 14px 14px;font-size:12px;color:var(--text-tertiary,#6a6970);}',
       '.cpa-afl-btn{border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);border-radius:8px;padding:5px 11px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:5px;}',
@@ -2199,17 +2666,23 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var maxRpm = Number(f.max_rpm || 0);
     var us = f.usage_summary && typeof f.usage_summary === 'object' ? f.usage_summary : null;
     var todayReqs = us && us.today ? Number(us.today.requests || 0) : 0;
+    var cost5h = us && us.window_5h ? Number(us.window_5h.cost_usd || 0) : 0;
+    var req5h = us && us.window_5h ? Number(us.window_5h.requests || 0) : 0;
+    var tok5h = us && us.window_5h ? Number(us.window_5h.total_tokens || 0) : 0;
     var cost7d = us && us.window_7d ? Number(us.window_7d.cost_usd || 0) : 0;
     var costLife = us && us.lifetime ? Number(us.lifetime.cost_usd || 0) : 0;
     var tok7d = us && us.window_7d ? Number(us.window_7d.total_tokens || 0) : 0;
+    var show5h = hasFiveHourQuota(f);
 
     var infLabel = maxConc > 0 ? (inf + '/' + maxConc) : String(inf);
     var infTone = inf > 0 ? (maxConc > 0 && inf >= maxConc ? 'warn' : 'ok') : 'muted';
+    var spendTip = '当前5H: ' + req5h + '次 / ' + formatTokensShort(tok5h) + ' / ' + formatUSD(cost5h) + ' · 今日: ' + todayReqs + '次 · 7天: ' + formatTokensShort(tok7d) + ' / ' + formatUSD(cost7d) + ' · 累计: ' + formatUSD(costLife);
 
     if (compact) {
       return '<div class="cpa-afl-mono" style="display:flex;align-items:center;gap:6px;font-size:11.5px;white-space:nowrap;">' +
         '<span class="cpa-afl-chip ' + infTone + '" title="实时并发 / RPM: ' + rpm + '">并发 ' + infLabel + '</span>' +
-        '<span title="今日请求 ' + todayReqs + ' · 7D Tokens ' + formatTokensShort(tok7d) + '">7d <strong>' + formatUSD(cost7d) + '</strong></span>' +
+        (show5h ? '<span title="' + escapeHtml(spendTip) + '">5h <strong>' + formatUSD(cost5h) + '</strong></span>' : '') +
+        '<span title="' + escapeHtml(spendTip) + '">7d <strong>' + formatUSD(cost7d) + '</strong></span>' +
         '</div>';
     }
 
@@ -2217,8 +2690,9 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '<div style="display:flex;align-items:center;gap:4px;font-size:11px;">' +
         '<span class="cpa-afl-chip ' + infTone + '" title="实时进行中请求数">并发 ' + infLabel + '</span>' +
         (rpm > 0 || maxRpm > 0 ? '<span class="cpa-afl-chip" title="近 1 分钟请求数">' + rpm + (maxRpm > 0 ? '/' + maxRpm : '') + ' rpm</span>' : '') +
+        (show5h ? '<span class="cpa-afl-chip info" title="' + escapeHtml(spendTip) + '">5h ' + formatUSD(cost5h) + '</span>' : '') +
       '</div>' +
-      '<div style="font-size:11.5px;color:var(--text-secondary,#4d4c52);display:flex;align-items:center;gap:5px;white-space:nowrap;" title="7天 Tokens: ' + formatTokensShort(tok7d) + ' · 累计花费: ' + formatUSD(costLife) + '">' +
+      '<div style="font-size:11.5px;color:var(--text-secondary,#4d4c52);display:flex;align-items:center;gap:5px;white-space:nowrap;" title="' + escapeHtml(spendTip) + '">' +
         '<span>今 ' + todayReqs + '次</span>' +
         '<span style="opacity:.45;">·</span>' +
         '<span>7d <strong style="color:var(--text-primary,#16161a);">' + formatUSD(cost7d) + '</strong></span>' +
@@ -2361,13 +2835,14 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '</div>';
     }
 
-    // Card 3: Cost Ledger, Cache Hit, Error Counts & Cooldowns
+    // Card 3: Cost Ledger, Per-5H-Window Breakdown, Cache Hit & Cooldowns
     var us = f.usage_summary && typeof f.usage_summary === 'object' ? f.usage_summary : null;
     var usageTableHtml = '<div style="color:var(--text-tertiary,#6a6970);">暂无用量台账记录。</div>';
     if (us) {
+      var label5h = us.five_hour_anchored ? '当前 5H (对齐)' : '当前 5H';
       var rows = [
         ['今日', us.today],
-        ['近 5H', us.window_5h],
+        [label5h, us.window_5h],
         ['近 7D', us.window_7d],
         ['累计', us.lifetime]
       ];
@@ -2380,6 +2855,27 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         '</tbody></table>';
       if (typeof us.cache_hit_rate === 'number') {
         usageTableHtml += '<div style="font-size:11.5px;color:var(--text-secondary,#4d4c52);">今日缓存命中率：<strong class="cpa-afl-mono">' + us.cache_hit_rate.toFixed(1) + '%</strong></div>';
+      }
+      if (Array.isArray(us.five_hour_windows) && us.five_hour_windows.length > 0) {
+        var max5hCost = 0.0001;
+        for (var fi = 0; fi < us.five_hour_windows.length; fi++) {
+          var fc = Number(us.five_hour_windows[fi].cost_usd || 0);
+          if (fc > max5hCost) max5hCost = fc;
+        }
+        usageTableHtml += '<div style="border-top:1px solid var(--border-color,#e0dcd2);padding-top:6px;">' +
+          '<div style="font-size:11px;font-weight:650;color:var(--text-tertiary,#6a6970);margin-bottom:4px;">每个 5H 窗口花费' + (us.five_hour_anchored ? '（按限额重置时间对齐）' : '（按 5H 分段）') + '</div>' +
+          '<div class="cpa-afl-5h-list cpa-afl-mono">' +
+            us.five_hour_windows.map(function (win) {
+              var cost = Number(win.cost_usd || 0);
+              var pct = cost > 0 ? Math.max(6, Math.round((cost / max5hCost) * 100)) : 0;
+              var rng = formatFiveHourRange(win.start_at, win.end_at);
+              return '<div class="cpa-afl-5h-row" title="' + escapeHtml(rng + ' · 请求 ' + Number(win.requests || 0) + ' · Tokens ' + formatTokensShort(win.total_tokens || 0)) + '">' +
+                '<span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">' + escapeHtml(rng) + (win.current ? ' <span style="color:var(--primary-color,#0e3f66);font-weight:700;">今</span>' : '') + '</span>' +
+                '<div class="cpa-afl-5h-bar-bg"><div class="cpa-afl-5h-bar-fill" style="width:' + pct + '%;"></div></div>' +
+                '<span style="white-space:nowrap;">' + Number(win.requests || 0) + '次 · <strong>' + formatUSD(cost) + '</strong></span>' +
+              '</div>';
+            }).join('') +
+          '</div></div>';
       }
     }
 
@@ -2536,25 +3032,15 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         escapeHtml(formatRelativeTime(tsRaw)) + '</td>';
     }
 
-    // 9. Sticky Actions
+    // 9. Sticky Actions (keep enable switch visible; collapse all other actions into overflow menu)
     var stBusy = state.statusBusy[key] === true;
-    var rfBusy = state.refreshBusy[key] === true;
-    var vfBusy = state.verifyBusy[key] === true;
-    var verifyTitle = (prov === 'codex' && f.use_siwc === true) ? '测活（开启 SIWC，仅走 SIWC 通道）' : '测活（推理连通性探测）';
+    var rowBusy = state.refreshBusy[key] === true || state.verifyBusy[key] === true || state.resetCreditBusy[key] === true;
     html += '<td class="right sticky-right no-dim" style="white-space:nowrap;">' +
       '<div class="cpa-afl-actions">' +
         (!virtual
           ? '<button type="button" role="switch" aria-checked="' + (!f.disabled ? 'true' : 'false') + '" class="cpa-afl-switch" ' + (stBusy ? 'disabled' : '') + ' data-afl-act="toggle" data-key="' + escapeHtml(key) + '" title="' + (f.disabled ? '点击启用' : '点击禁用') + '"><span class="cpa-afl-switch-thumb"></span></button>'
           : '') +
-        (!virtual
-          ? '<button type="button" class="cpa-afl-icon-btn" ' + (f.disabled || vfBusy ? 'disabled' : '') + ' data-afl-act="verify" data-key="' + escapeHtml(key) + '" title="' + escapeHtml(verifyTitle) + '"><span class="' + (vfBusy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + ICON_PULSE + '</span></button>'
-          : '') +
-        '<button type="button" class="cpa-afl-icon-btn" data-afl-act="models" data-key="' + escapeHtml(key) + '" title="查看支持模型">' + ICON_MODELS + '</button>' +
-        (!virtual
-          ? '<button type="button" class="cpa-afl-icon-btn" data-afl-act="edit" data-key="' + escapeHtml(key) + '" title="编辑前缀 / 代理 / 调度 / 限流 / 订阅到期 / 备注">' + ICON_EDIT + '</button>' +
-            '<button type="button" class="cpa-afl-icon-btn" ' + (f.disabled || rfBusy ? 'disabled' : '') + ' data-afl-act="refresh" data-key="' + escapeHtml(key) + '" title="手动刷新凭据"><span class="' + (rfBusy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + ICON_REFRESH + '</span></button>' +
-            '<button type="button" class="cpa-afl-icon-btn" data-afl-act="more" data-key="' + escapeHtml(key) + '" title="更多操作">' + ICON_MORE + '</button>'
-          : '') +
+        '<button type="button" class="cpa-afl-icon-btn" data-afl-act="more" data-key="' + escapeHtml(key) + '" title="更多操作（测活 / 重登 / 配额 / 模型 / 编辑 / 刷新 / 删除）"><span class="' + (rowBusy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + (rowBusy ? ICON_REFRESH : ICON_MORE) + '</span></button>' +
       '</div></td>';
 
     html += '</tr>';
@@ -2636,6 +3122,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       ['reset', '按重置券数'],
       ['inflight', '按当前并发'],
       ['today', '按今日请求'],
+      ['spend5h', '按 5H 花费'],
       ['spend', '按 7D 花费'],
       ['total', '按累计花费'],
       ['priority', '按优先级/权重'],
@@ -2806,17 +3293,37 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var q = extractQuotaSummary(f);
     var rcCount = q && q.resetCredits ? Number(q.resetCredits.available_count || 0) : 0;
     var key = fileKey(f);
-    el.innerHTML =
-      (!f.disabled ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="verify" data-key="' + escapeHtml(key) + '">' + (prov === 'codex' && f.use_siwc ? '测活（仅 SIWC）' : '测活（推理探测）') + '</button>' : '') +
-      (supportsLiveQuotaProbe(f) ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="probe-quota" data-key="' + escapeHtml(key) + '">刷新配额与积分</button>' : '') +
-      (prov === 'codex' && rcCount > 0 ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="consume-reset" data-key="' + escapeHtml(key) + '">使用重置券 (剩 ' + rcCount + ')</button>' : '') +
-      (cds.length > 0 && f.auth_index ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="reset-cd" data-key="' + escapeHtml(key) + '">重置冷却</button>' : '') +
-      (needsSignIn(f) ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="relogin" data-key="' + escapeHtml(key) + '">重新登录</button>' : '') +
-      '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="download" data-key="' + escapeHtml(key) + '">下载 JSON</button>' +
-      '<div class="cpa-afl-menu-sep"></div>' +
-      '<button type="button" class="cpa-afl-menu-item danger" data-afl-menu-act="delete" data-key="' + escapeHtml(key) + '">删除认证文件</button>';
+    var virtual = isRuntimeOnly(f);
+    var itemsHtml = '';
+    if (!virtual) {
+      if (!f.disabled) {
+        itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="verify" data-key="' + escapeHtml(key) + '">' + (prov === 'codex' && f.use_siwc ? '测活（仅 SIWC）' : '测活（推理探测）') + '</button>';
+      }
+      if (supportsLiveQuotaProbe(f)) {
+        itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="probe-quota" data-key="' + escapeHtml(key) + '">刷新配额与积分</button>';
+      }
+      if (prov === 'codex' && rcCount > 0) {
+        itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="consume-reset" data-key="' + escapeHtml(key) + '">使用重置券 (剩 ' + rcCount + ')</button>';
+      }
+      if (cds.length > 0 && f.auth_index) {
+        itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="reset-cd" data-key="' + escapeHtml(key) + '">重置冷却</button>';
+      }
+      itemsHtml += '<button type="button" class="cpa-afl-menu-item" style="' + (needsSignIn(f) ? 'color:var(--primary-color,#0e3f66);font-weight:700;' : '') + '" data-afl-menu-act="relogin" data-key="' + escapeHtml(key) + '">' + (needsSignIn(f) ? '重新登录（需恢复）' : '重新登录') + '</button>';
+      itemsHtml += '<div class="cpa-afl-menu-sep"></div>';
+    }
+    itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="models" data-key="' + escapeHtml(key) + '">查看支持模型</button>';
+    if (!virtual) {
+      itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="edit" data-key="' + escapeHtml(key) + '">编辑属性</button>';
+      if (!f.disabled) {
+        itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="refresh" data-key="' + escapeHtml(key) + '">手动刷新凭据</button>';
+      }
+      itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="download" data-key="' + escapeHtml(key) + '">下载 JSON</button>';
+      itemsHtml += '<div class="cpa-afl-menu-sep"></div>';
+      itemsHtml += '<button type="button" class="cpa-afl-menu-item danger" data-afl-menu-act="delete" data-key="' + escapeHtml(key) + '">删除认证文件</button>';
+    }
+    el.innerHTML = itemsHtml;
 
-    var top = Math.min(window.innerHeight - el.offsetHeight - 12, state.openMenuRect.bottom + 4);
+    var top = Math.max(12, Math.min(window.innerHeight - el.offsetHeight - 12, state.openMenuRect.bottom + 4));
     var left = Math.max(12, state.openMenuRect.right - el.offsetWidth);
     el.style.top = top + 'px';
     el.style.left = left + 'px';
@@ -2896,17 +3403,94 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       foot = '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">取消</button>' +
         '<button type="button" class="cpa-afl-btn primary" data-afl-confirm-reset-credit="1">确认使用</button>';
     } else if (m.type === 'relogin') {
-      title = 'OAuth 重新登录恢复';
-      if (m.loading) {
-        body = '<div style="color:var(--text-tertiary,#6a6970);">正在生成授权链接...</div>';
-      } else if (m.error) {
-        body = '<div style="color:var(--error-color,#c43a2c);">' + escapeHtml(m.error) + '</div>';
-      } else {
-        body = '<div>请在新窗口打开以下 OAuth 链接完成重新登录，完成后刷新列表即可恢复：</div>' +
-          '<div class="cpa-afl-mono" style="padding:8px 10px;border-radius:8px;background:var(--bg-secondary,#efece5);word-break:break-all;font-size:11.5px;">' + escapeHtml(m.url) + '</div>';
-        foot = '<button type="button" class="cpa-afl-btn" data-afl-copy="' + escapeHtml(m.url) + '">复制链接</button>' +
-          '<a class="cpa-afl-btn primary" href="' + escapeHtml(m.url) + '" target="_blank" rel="noopener">打开登录页</a>' +
+      title = '重新登录恢复';
+      var modeTabsHtml = '';
+      if (m.isCodex) {
+        modeTabsHtml = '<div class="cpa-afl-seg">' +
+          '<button type="button" class="cpa-afl-seg-btn ' + (m.mode === 'vault' ? 'active' : '') + '" data-afl-relogin-mode="vault">托管一键重登' + (m.vaultProfile ? ' ✓' : '') + '</button>' +
+          '<button type="button" class="cpa-afl-seg-btn ' + (m.mode === 'auto' ? 'active' : '') + '" data-afl-relogin-mode="auto">账密自动重登</button>' +
+          '<button type="button" class="cpa-afl-seg-btn ' + (m.mode === 'browser' ? 'active' : '') + '" data-afl-relogin-mode="browser">浏览器链接</button>' +
+        '</div>';
+      }
+
+      if (m.isCodex && m.authSvcLoading) {
+        body = modeTabsHtml + '<div style="color:var(--text-tertiary,#6a6970);">正在检测自动重登服务与托管保险库...</div>';
+      } else if (m.isCodex && m.mode === 'vault') {
+        if (!m.authSvcConfigured) {
+          body = modeTabsHtml + '<div class="cpa-afl-notice warn">尚未配置 <strong>codex-auth-service</strong>，请先在 OAuth 页面配置认证服务，或切换至「浏览器链接」完成重登。</div>';
+        } else if (!m.vaultProfile) {
+          body = modeTabsHtml + '<div class="cpa-afl-notice">该凭据尚未录入自动重登加密保险库。请切换至「<strong>账密自动重登</strong>」并勾选“保存到自动重登保险库”，下次即可一键免密重登。</div>';
+          foot = '<button type="button" class="cpa-afl-btn primary" data-afl-relogin-mode="auto">前往账密自动重登</button>' +
+            '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">关闭</button>';
+        } else {
+          var vp = m.vaultProfile;
+          var vStatus = vp.in_flight ? '重登中' : (vp.last_error ? ('上次报错: ' + vp.last_error) : (vp.enabled === false ? '已停用自动维护' : '已托管就绪'));
+          body = modeTabsHtml +
+            '<div class="cpa-afl-notice ' + (vp.last_error ? 'warn' : 'ok') + '">' +
+              '<div><strong>保险库账号：</strong><span class="cpa-afl-mono">' + escapeHtml(vp.email || m.file.email || m.file.name) + '</span></div>' +
+              '<div style="margin-top:3px;font-size:11.5px;">状态：' + escapeHtml(vStatus) + ' · 维护 Codex: ' + (vp.maintain_codex !== false ? '开' : '关') + ' · 维护 SIWC: ' + (vp.maintain_siwc ? '开' : '关') + '</div>' +
+            '</div>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">重登模式</span>' +
+              '<select class="cpa-afl-input" data-afl-relogin-field="vaultMode">' +
+                '<option value="auto" ' + (m.vaultMode === 'auto' ? 'selected' : '') + '>auto（智能按需恢复 Codex / SIWC）</option>' +
+                '<option value="codex" ' + (m.vaultMode === 'codex' ? 'selected' : '') + '>codex（仅重登 Codex OAuth）</option>' +
+                '<option value="siwc" ' + (m.vaultMode === 'siwc' ? 'selected' : '') + '>siwc（仅重登 SIWC 绑定）</option>' +
+                '<option value="both" ' + (m.vaultMode === 'both' ? 'selected' : '') + '>both（同时重登 Codex + SIWC）</option>' +
+              '</select>' +
+            '</label>' +
+            (m.vaultMsg ? '<div class="cpa-afl-notice ' + (m.vaultErr ? 'err' : 'ok') + '">' + escapeHtml(m.vaultMsg) + '</div>' : '');
+          foot = '<button type="button" class="cpa-afl-btn primary" ' + (m.vaultBusy ? 'disabled' : '') + ' data-afl-relogin-act="vault-go">' + (m.vaultBusy ? '重登执行中...' : '立即一键重登') + '</button>' +
+            '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">关闭</button>';
+        }
+      } else if (m.isCodex && m.mode === 'auto') {
+        var stageText = m.autoStage ? (RELOGIN_STAGE_LABELS[m.autoStage] || m.autoStage) : '';
+        body = modeTabsHtml +
+          (!m.authSvcConfigured ? '<div class="cpa-afl-notice warn">尚未配置 <strong>codex-auth-service</strong>（base_url / service_token），请先在 OAuth 页面完成配置，或切换至「浏览器链接」。</div>' : '') +
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">账号邮箱</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="email" type="email" placeholder="name@example.com" value="' + escapeHtml(m.autoForm.email) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">账号密码</span><input class="cpa-afl-input" data-afl-relogin-field="password" type="password" placeholder="输入密码" value="' + escapeHtml(m.autoForm.password) + '"></label>' +
+          '</div>' +
+          '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">TOTP 密钥 (可选)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="mfa_secret" type="password" placeholder="Base32 MFA Secret" value="' + escapeHtml(m.autoForm.mfa_secret) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">工作区策略</span>' +
+              '<select class="cpa-afl-input" data-afl-relogin-field="workspace_policy">' +
+                '<option value="auto" ' + (m.autoForm.workspace_policy === 'auto' ? 'selected' : '') + '>auto（自动）</option>' +
+                '<option value="personal" ' + (m.autoForm.workspace_policy === 'personal' ? 'selected' : '') + '>personal（个人）</option>' +
+                '<option value="org" ' + (m.autoForm.workspace_policy === 'org' ? 'selected' : '') + '>org（组织/团队）</option>' +
+              '</select>' +
+            '</label>' +
+          '</div>' +
+          '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">本次登录代理 (可选，留空继承凭据/全局代理)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="proxy_url" type="text" placeholder="socks5://127.0.0.1:7890" value="' + escapeHtml(m.autoForm.proxy_url) + '"></label>' +
+          '<div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;">' +
+            '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="cpa-afl-chk" data-afl-relogin-check="bind_siwc" ' + (m.autoForm.bind_siwc ? 'checked' : '') + '><span>同时绑定/刷新 SIWC</span></label>' +
+            '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="cpa-afl-chk" data-afl-relogin-check="save_for_auto_relogin" ' + (m.autoForm.save_for_auto_relogin ? 'checked' : '') + '><span>保存到自动重登保险库</span></label>' +
+          '</div>' +
+          (m.autoMsg || stageText ? '<div class="cpa-afl-notice ' + (m.autoErr ? 'err' : (m.autoBusy ? '' : 'ok')) + '">' + escapeHtml(m.autoMsg || '') + (stageText ? (' · 阶段：' + escapeHtml(stageText)) : '') + '</div>' : '');
+        foot = (m.autoBusy
+          ? '<button type="button" class="cpa-afl-btn danger" data-afl-relogin-act="auto-cancel">取消任务</button>'
+          : '<button type="button" class="cpa-afl-btn primary" ' + (!m.authSvcConfigured ? 'disabled' : '') + ' data-afl-relogin-act="auto-start">开始自动重登</button>') +
           '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">关闭</button>';
+      } else {
+        if (m.browserLoading) {
+          body = modeTabsHtml + '<div style="color:var(--text-tertiary,#6a6970);">正在生成 OAuth 授权链接...</div>';
+        } else {
+          body = modeTabsHtml +
+            (m.browserUrl
+              ? '<div>打开以下 OAuth 链接完成重新登录；如在远程浏览器登录，可将最终回调地址粘贴到下方提交：</div>' +
+                '<div class="cpa-afl-mono" style="padding:8px 10px;border-radius:8px;background:var(--bg-secondary,#efece5);word-break:break-all;font-size:11.5px;">' + escapeHtml(m.browserUrl) + '</div>' +
+                (m.browserUserCode ? '<div class="cpa-afl-notice"><strong>设备验证码：</strong><span class="cpa-afl-mono" style="font-size:14px;font-weight:700;">' + escapeHtml(m.browserUserCode) + '</span></div>' : '') +
+                '<div style="display:flex;gap:6px;align-items:center;">' +
+                  '<input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="browserCallbackUrl" type="text" placeholder="可选：粘贴回调 URL（http://localhost:.../callback?code=...&state=...）" value="' + escapeHtml(m.browserCallbackUrl) + '">' +
+                  '<button type="button" class="cpa-afl-btn" style="white-space:nowrap;" ' + (m.browserSubmitting ? 'disabled' : '') + ' data-afl-relogin-act="browser-cb-submit">' + (m.browserSubmitting ? '提交中...' : '提交回调') + '</button>' +
+                '</div>'
+              : '') +
+            (m.browserMsg ? '<div class="cpa-afl-notice ' + (m.browserErr ? 'err' : 'ok') + '">' + escapeHtml(m.browserMsg) + '</div>' : '');
+          foot = (m.browserUrl
+            ? '<button type="button" class="cpa-afl-btn" data-afl-copy="' + escapeHtml(m.browserUrl) + '">复制链接</button>' +
+              '<a class="cpa-afl-btn primary" href="' + escapeHtml(m.browserUrl) + '" target="_blank" rel="noopener">打开登录页</a>'
+            : '<button type="button" class="cpa-afl-btn primary" data-afl-relogin-act="browser-regen">重新生成链接</button>') +
+            '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">关闭</button>';
+        }
       }
     }
 
@@ -3256,6 +3840,9 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (!mf) return;
       if (mAct === 'download') downloadFile(mf.name);
       else if (mAct === 'verify') verifyLivenessFile(mf);
+      else if (mAct === 'models') openModelsModal(mf);
+      else if (mAct === 'edit') openEditModal(mf);
+      else if (mAct === 'refresh') manualRefreshFile(mf);
       else if (mAct === 'probe-quota') probeLiveQuota(mf);
       else if (mAct === 'consume-reset') {
         state.modal = { type: 'confirm-reset-credit', file: mf };
@@ -3270,8 +3857,31 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     }
 
     if (target.id === 'cpa-afl-modal-bg' || target.closest('[data-afl-modal-close="1"]')) {
-      state.modal = null;
-      renderModal();
+      closeModal();
+      return;
+    }
+    var reloginModeBtn = target.closest('[data-afl-relogin-mode]');
+    if (reloginModeBtn && state.modal && state.modal.type === 'relogin') {
+      var nextMode = reloginModeBtn.getAttribute('data-afl-relogin-mode');
+      if (nextMode && state.modal.mode !== nextMode) {
+        stopReloginPoll();
+        state.modal.mode = nextMode;
+        if (nextMode === 'browser' && !state.modal.browserUrl && !state.modal.browserLoading) {
+          loadBrowserReloginURL();
+        } else {
+          renderModal();
+        }
+      }
+      return;
+    }
+    var reloginActBtn = target.closest('[data-afl-relogin-act]');
+    if (reloginActBtn && state.modal && state.modal.type === 'relogin') {
+      var rAct = reloginActBtn.getAttribute('data-afl-relogin-act');
+      if (rAct === 'vault-go') triggerVaultRelogin();
+      else if (rAct === 'auto-start') startAutoRelogin();
+      else if (rAct === 'auto-cancel') cancelAutoRelogin();
+      else if (rAct === 'browser-regen') loadBrowserReloginURL();
+      else if (rAct === 'browser-cb-submit') submitBrowserReloginCallback();
       return;
     }
     var copyBtn = target.closest('[data-afl-copy]');
@@ -3288,15 +3898,13 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     }
     if (target.closest('[data-afl-confirm-del="1"]') && state.modal && state.modal.type === 'confirm-delete') {
       var namesToDel = state.modal.names.slice();
-      state.modal = null;
-      renderModal();
+      closeModal();
       deleteFilesByNames(namesToDel);
       return;
     }
     if (target.closest('[data-afl-confirm-reset-credit="1"]') && state.modal && state.modal.type === 'confirm-reset-credit') {
       var targetFile = state.modal.file;
-      state.modal = null;
-      renderModal();
+      closeModal();
       consumeResetCreditFile(targetFile);
       return;
     }
@@ -3316,12 +3924,33 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var field = e.target && e.target.getAttribute ? e.target.getAttribute('data-afl-edit-field') : '';
     if (field && state.modal && state.modal.type === 'edit') {
       state.modal.form[field] = e.target.value;
+      return;
+    }
+    var rField = e.target && e.target.getAttribute ? e.target.getAttribute('data-afl-relogin-field') : '';
+    if (rField && state.modal && state.modal.type === 'relogin') {
+      if (rField === 'browserCallbackUrl') state.modal.browserCallbackUrl = e.target.value;
+      else if (rField === 'vaultMode') state.modal.vaultMode = e.target.value;
+      else state.modal.autoForm[rField] = e.target.value;
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    if (!e.target || !e.target.getAttribute) return;
+    var rField = e.target.getAttribute('data-afl-relogin-field');
+    if (rField && state.modal && state.modal.type === 'relogin') {
+      if (rField === 'vaultMode') state.modal.vaultMode = e.target.value;
+      else if (rField === 'workspace_policy') state.modal.autoForm.workspace_policy = e.target.value;
+      return;
+    }
+    var rChk = e.target.getAttribute('data-afl-relogin-check');
+    if (rChk && state.modal && state.modal.type === 'relogin') {
+      state.modal.autoForm[rChk] = Boolean(e.target.checked);
     }
   });
 
   document.addEventListener('keydown', function (e) {
     if (e.key === 'Escape') {
-      if (state.modal) { state.modal = null; renderModal(); }
+      if (state.modal) { closeModal(); }
       if (state.openMenuKey) { state.openMenuKey = ''; state.openMenuRect = null; renderOverflowMenu(); }
       if (state.colMenuOpen) { state.colMenuOpen = false; renderListRoot(); }
     }
