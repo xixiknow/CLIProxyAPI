@@ -214,6 +214,9 @@ type resultPolicyHolder struct {
 type Manager struct {
 	lazyAntigravityCatalog    func(context.Context, string)
 	inFlightTracker           *inFlightTracker
+	rpmTracker                *authRPMTracker
+	codexQuotaMu              sync.RWMutex
+	codexQuotaCache           map[string]*CodexQuotaSnapshot
 	store                     Store
 	cooldownStore             CooldownStateStore
 	pendingCooldownStateStore CooldownStateStore
@@ -316,6 +319,8 @@ func NewManager(store Store, selector Selector, hook Hook) *Manager {
 	}
 	manager := &Manager{
 		inFlightTracker:       newInFlightTracker(),
+		rpmTracker:            newAuthRPMTracker(),
+		codexQuotaCache:       make(map[string]*CodexQuotaSnapshot),
 		store:                 store,
 		authLoadGate:          semaphore.NewWeighted(math.MaxInt64),
 		executors:             make(map[string]ProviderExecutor),

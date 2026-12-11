@@ -21,6 +21,9 @@ var authEditableFields = []editableField{
 	{label: "Prefix", key: "prefix"},
 	{label: "Proxy URL", key: "proxy_url"},
 	{label: "Priority", key: "priority"},
+	{label: "Max Conc", key: "max_concurrency"},
+	{label: "Max RPM", key: "max_rpm"},
+	{label: "Sub Expiry", key: "subscription_expires_at"},
 }
 
 // authTabModel displays auth credential files with interactive management.
@@ -303,7 +306,16 @@ func (m authTabModel) renderDetail(f map[string]any) string {
 		{"Auth Type", "auth_type", false},
 		{"Prefix", "prefix", true},
 		{"Proxy URL", "proxy_url", true},
+		{"Proxy", "proxy_label", false},
 		{"Priority", "priority", true},
+		{"Max Conc", "max_concurrency", true},
+		{"Max RPM", "max_rpm", true},
+		{"Sub Expiry", "subscription_expires_at", true},
+		{"In-Flight", "in_flight", false},
+		{"RPM", "rpm", false},
+		{"SIWC", "siwc_status", false},
+		{"Use SIWC", "use_siwc", false},
+		{"Verified", "inference_verified", false},
 		{"Project ID", "project_id", false},
 		{"Disabled", "disabled", false},
 		{"Created", "created_at", false},
@@ -329,6 +341,84 @@ func (m authTabModel) renderDetail(f map[string]any) string {
 			editMark)
 		sb.WriteString(line)
 		sb.WriteString("\n")
+	}
+
+	// Render structured v8 summaries (plan/org, active hours, Codex quota/credits/vouchers, spend, errors).
+	renderExtra := func(label, val string) {
+		if strings.TrimSpace(val) == "" {
+			return
+		}
+		sb.WriteString(fmt.Sprintf("    │ %s %s\n",
+			labelStyle.Render(fmt.Sprintf("%-12s:", label)),
+			valueStyle.Render(val)))
+	}
+	if idTok, ok := f["id_token"].(map[string]any); ok && idTok != nil {
+		var parts []string
+		if p := getString(idTok, "plan_type"); p != "" {
+			parts = append(parts, p)
+		}
+		if org := getString(idTok, "organization_title"); org != "" {
+			parts = append(parts, org)
+		}
+		if len(parts) > 0 {
+			renderExtra("Plan / Org", strings.Join(parts, " · "))
+		}
+	}
+	if ah, ok := f["active_hours"].(map[string]any); ok && ah != nil {
+		ahStr := fmt.Sprintf("%s-%s %s", getString(ah, "start"), getString(ah, "end"), getString(ah, "timezone"))
+		if active, okAct := f["active_hours_active"].(bool); okAct && !active {
+			ahStr += " (resting)"
+		}
+		renderExtra("Active Hrs", strings.TrimSpace(ahStr))
+	}
+	if cq, ok := f["codex_quota"].(map[string]any); ok && cq != nil {
+		var parts []string
+		if pw, ok := cq["primary"].(map[string]any); ok && pw != nil {
+			if used, okU := pw["used_percent"].(float64); okU {
+				parts = append(parts, fmt.Sprintf("5h rem %.0f%%", 100-used))
+			}
+		}
+		if sw, ok := cq["secondary"].(map[string]any); ok && sw != nil {
+			if used, okU := sw["used_percent"].(float64); okU {
+				parts = append(parts, fmt.Sprintf("7d rem %.0f%%", 100-used))
+			}
+		}
+		if cr, ok := cq["credits"].(map[string]any); ok && cr != nil {
+			if getBool(cr, "unlimited") {
+				parts = append(parts, "credits=unlimited")
+			} else if getBool(cr, "has_credits") {
+				parts = append(parts, "credits="+getAnyString(cr, "balance"))
+			}
+		}
+		if rc, ok := cq["reset_credits"].(map[string]any); ok && rc != nil {
+			if cnt, okC := rc["available_count"].(float64); okC && cnt > 0 {
+				parts = append(parts, fmt.Sprintf("vouchers=%.0f", cnt))
+			}
+		}
+		if len(parts) > 0 {
+			renderExtra("Codex Quota", strings.Join(parts, " | "))
+		}
+	}
+	if us, ok := f["usage_summary"].(map[string]any); ok && us != nil {
+		var parts []string
+		if today, ok := us["today"].(map[string]any); ok && today != nil {
+			parts = append(parts, fmt.Sprintf("today=%.0f req $%.2f", getFloat(today, "requests"), getFloat(today, "cost_usd")))
+		}
+		if w7, ok := us["window_7d"].(map[string]any); ok && w7 != nil {
+			parts = append(parts, fmt.Sprintf("7d=$%.2f", getFloat(w7, "cost_usd")))
+		}
+		if life, ok := us["lifetime"].(map[string]any); ok && life != nil {
+			parts = append(parts, fmt.Sprintf("total=$%.2f", getFloat(life, "cost_usd")))
+		}
+		if len(parts) > 0 {
+			renderExtra("Usage/Cost", strings.Join(parts, " | "))
+		}
+	}
+	if ec, ok := f["error_counts"].(map[string]any); ok && ec != nil {
+		e429, e401, e403, e5xx := getFloat(ec, "status_429"), getFloat(ec, "status_401"), getFloat(ec, "status_403"), getFloat(ec, "status_5xx")
+		if e429 > 0 || e401 > 0 || e403 > 0 || e5xx > 0 {
+			renderExtra("Errors", fmt.Sprintf("429:%.0f 401:%.0f 403:%.0f 5xx:%.0f", e429, e401, e403, e5xx))
+		}
 	}
 
 	sb.WriteString("    └─────────────────────────────────────────────\n")
@@ -360,14 +450,19 @@ func (m authTabModel) handleEditInput(msg tea.KeyMsg) (authTabModel, tea.Cmd) {
 		m.editing = false
 		m.editInput.Blur()
 		fields := map[string]any{}
-		if fieldKey == "priority" {
-			p, err := strconv.Atoi(value)
-			if err != nil {
-				return m, func() tea.Msg {
-					return authActionMsg{err: fmt.Errorf("%s: %s", T("invalid_int"), value)}
+		if fieldKey == "priority" || fieldKey == "max_concurrency" || fieldKey == "max_rpm" {
+			trimmed := strings.TrimSpace(value)
+			if trimmed == "" {
+				fields[fieldKey] = nil
+			} else {
+				p, err := strconv.Atoi(trimmed)
+				if err != nil {
+					return m, func() tea.Msg {
+						return authActionMsg{err: fmt.Errorf("%s: %s", T("invalid_int"), value)}
+					}
 				}
+				fields[fieldKey] = p
 			}
-			fields[fieldKey] = p
 		} else {
 			fields[fieldKey] = value
 		}
@@ -469,6 +564,42 @@ func (m authTabModel) handleNormalInput(msg tea.KeyMsg) (authTabModel, tea.Cmd) 
 		return m, m.startEdit(1) // proxy_url
 	case "3":
 		return m, m.startEdit(2) // priority
+	case "4":
+		return m, m.startEdit(3) // max_concurrency
+	case "5":
+		return m, m.startEdit(4) // max_rpm
+	case "6":
+		return m, m.startEdit(5) // subscription_expires_at
+	case "v", "V":
+		if m.cursor < len(m.files) {
+			f := m.files[m.cursor]
+			name := getString(f, "name")
+			return m, func() tea.Msg {
+				res, err := m.client.VerifyAuthFile(name)
+				if err != nil {
+					return authActionMsg{err: err}
+				}
+				ch := getString(res, "probe_channel")
+				if ch == "" {
+					ch = getString(f, "provider")
+				}
+				lat := int64(getFloat(res, "latency_ms"))
+				return authActionMsg{action: fmt.Sprintf(T("verified_auth"), name, strings.ToUpper(ch), lat)}
+			}
+		}
+		return m, nil
+	case "Q":
+		if m.cursor < len(m.files) {
+			f := m.files[m.cursor]
+			name := getString(f, "name")
+			return m, func() tea.Msg {
+				if _, err := m.client.RefreshCodexQuota(name); err != nil {
+					return authActionMsg{err: err}
+				}
+				return authActionMsg{action: fmt.Sprintf(T("quota_refreshed"), name)}
+			}
+		}
+		return m, nil
 	case "r":
 		m.status = ""
 		return m, m.fetchFiles

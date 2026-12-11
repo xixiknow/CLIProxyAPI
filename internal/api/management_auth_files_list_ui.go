@@ -50,12 +50,22 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     'google-ultra': { bg: 'rgba(37, 99, 235, 0.14)', text: '#1d4ed8', border: 'rgba(37, 99, 235, 0.32)' }
   };
 
+  var ZONE_META = [
+    { key: 'ok', label: '正常', color: 'var(--success-color,#1b7d52)' },
+    { key: 'cooldown', label: '冷却中', color: 'var(--warning-color,#b45309)' },
+    { key: 'resting', label: '休息中', color: '#6366f1' },
+    { key: 'relogin', label: '需重登', color: 'var(--error-color,#c43a2c)' },
+    { key: 'error', label: '异常', color: '#dc2626' },
+    { key: 'disabled', label: '已禁用', color: 'var(--text-tertiary,#6a6970)' }
+  ];
+
   function loadPrefs() {
     var fallback = {
       viewMode: 'card',
       density: 'standard',
       pageSize: 50,
-      columns: { quota: true, health: true, schedule: true, updated: true }
+      grouped: false,
+      columns: { quota: true, load: true, health: true, schedule: true, updated: true }
     };
     try {
       var raw = window.localStorage.getItem(PREFS_KEY);
@@ -67,8 +77,10 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         viewMode: parsed.viewMode === 'list' ? 'list' : 'card',
         density: parsed.density === 'compact' ? 'compact' : 'standard',
         pageSize: [20, 50, 100, 200].indexOf(Number(parsed.pageSize)) >= 0 ? Number(parsed.pageSize) : 50,
+        grouped: parsed.grouped === true,
         columns: {
           quota: cols.quota !== false,
+          load: cols.load !== false,
           health: cols.health !== false,
           schedule: cols.schedule !== false,
           updated: cols.updated !== false
@@ -85,6 +97,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         viewMode: state.viewMode,
         density: state.density,
         pageSize: state.pageSize,
+        grouped: state.grouped,
         columns: state.columns
       }));
     } catch (e) {}
@@ -106,28 +119,34 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     viewMode: initialPrefs.viewMode, // 'card' | 'list'
     density: initialPrefs.density,   // 'standard' | 'compact'
     pageSize: initialPrefs.pageSize, // 20 | 50 | 100 | 200
+    grouped: initialPrefs.grouped,   // boolean
     columns: initialPrefs.columns,
     colMenuOpen: false,
 
-    // Synced filters from native AuthFilesPage controls
+    // Synced filters from native AuthFilesPage controls + summary zone filter
     providerFilter: 'all',
     statusFilter: 'all', // 'all' | 'enabled' | 'disabled' | 'problem'
+    zoneFilter: 'all',   // 'all' | 'ok' | 'cooldown' | 'resting' | 'relogin' | 'error' | 'disabled'
     search: '',
-    sortKey: 'default',  // 'default' | 'az' | 'problem' | 'quota' | 'priority' | 'updated'
+    sortKey: 'default',  // 'default' | 'az' | 'problem' | 'quota' | 'expiry' | 'reset' | 'inflight' | 'today' | 'spend' | 'total' | 'priority' | 'updated'
     sortDir: 'asc',      // 'asc' | 'desc'
     page: 1,
 
-    // Selection & expansion
+    // Selection & expansion & collapsed status groups
     selected: {},        // name -> true
     lastClickedKey: '',
     expanded: {},        // key -> true
+    collapsedGroups: {}, // zoneKey -> true
 
     // Async trackers & caches
     statusBusy: {},      // key -> true
     refreshBusy: {},     // key -> true
+    verifyBusy: {},      // key -> true
+    verifyResults: {},   // key -> { ok, channel, latencyMs, error }
     cooldownBusy: {},    // authIndex -> true
     quotaBusy: {},       // authIndex -> true
-    quotaCache: {},      // authIndex -> { plan, primaryLabel, primaryPct, secondaryLabel, secondaryPct, rawSummary, error }
+    resetCreditBusy: {}, // key -> true
+    quotaCache: {},      // authIndex -> { plan, primary, secondary, credits, resetCredits, fetchedAt, live }
     detailCache: {},     // name -> { loading, data, error }
     batchBusy: false,
     dirtyForCardSync: false,
@@ -135,7 +154,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     // Active overflow menu & modal
     openMenuKey: '',
     openMenuRect: null,
-    modal: null,         // null | { type: 'models'|'edit'|'confirm-delete'|'relogin', ... }
+    modal: null,         // null | { type: 'models'|'edit'|'confirm-delete'|'relogin'|'confirm-reset-credit', ... }
     toasts: []
   };
 
@@ -212,37 +231,101 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     scheduleSync();
   }
 
+  function parseTimestampMs(raw) {
+    if (raw === undefined || raw === null || raw === '') return 0;
+    if (typeof raw === 'number' && isFinite(raw)) {
+      if (raw > 1e12) return raw;
+      if (raw > 1e9) return raw * 1000;
+      return 0;
+    }
+    var s = String(raw).trim();
+    if (!s) return 0;
+    if (/^\d+(?:\.\d+)?$/.test(s)) {
+      var num = parseFloat(s);
+      if (num > 1e12) return num;
+      if (num > 1e9) return num * 1000;
+      return 0;
+    }
+    var parsed = Date.parse(s);
+    return isFinite(parsed) ? parsed : 0;
+  }
+
+  function buildWindowInfo(label, usedPct, windowMinutes, resetAtMs) {
+    if (usedPct === null || usedPct === undefined || !isFinite(usedPct)) return null;
+    var used = Math.max(0, Math.min(100, Number(usedPct)));
+    var rem = Math.max(0, Math.min(100, Math.round(100 - used)));
+    var mins = (windowMinutes && isFinite(windowMinutes) && windowMinutes > 0) ? Math.round(windowMinutes) : 0;
+    var nowMs = Date.now();
+    var resetMs = resetAtMs && isFinite(resetAtMs) ? resetAtMs : 0;
+    var overdue = resetMs > 0 && resetMs <= nowMs;
+    var resetSec = resetMs > nowMs ? Math.round((resetMs - nowMs) / 1000) : 0;
+    var timePct = null;
+    var pace = null;
+    if (mins > 0 && resetMs > 0) {
+      var winMs = mins * 60000;
+      var elapsedMs = winMs - Math.max(0, resetMs - nowMs);
+      var clampedElapsed = Math.max(0, Math.min(winMs, elapsedMs));
+      timePct = Math.round((clampedElapsed / winMs) * 100);
+      if (timePct >= 5) {
+        pace = used / timePct;
+      }
+    }
+    return {
+      label: label || (mins ? formatWindowMinutes(mins) : '主窗口'),
+      usedPct: Math.round(used),
+      remainingPct: rem,
+      windowMinutes: mins,
+      resetAtMs: resetMs,
+      resetSec: resetSec,
+      overdue: overdue,
+      timePct: timePct,
+      pace: pace
+    };
+  }
+
   function parseCodexQuotaBody(bodyObj) {
     if (!bodyObj || typeof bodyObj !== 'object') return null;
     var plan = bodyObj.plan_type || bodyObj.planType || '';
     var rl = bodyObj.rate_limit || bodyObj.rateLimit || null;
-    var primaryPct = null;
-    var primaryLabel = '5h';
-    var secondaryPct = null;
-    var secondaryLabel = '周';
+    var primary = null;
+    var secondary = null;
     if (rl && typeof rl === 'object') {
       var pw = rl.primary_window || rl.primaryWindow;
       var sw = rl.secondary_window || rl.secondaryWindow;
       if (pw && typeof pw.used_percent === 'number') {
-        primaryPct = Math.max(0, Math.min(100, Math.round(100 - pw.used_percent)));
-        if (typeof pw.limit_window_seconds === 'number') {
-          primaryLabel = formatWindowMinutes(Math.round(pw.limit_window_seconds / 60));
+        var pMins = typeof pw.limit_window_seconds === 'number' ? Math.round(pw.limit_window_seconds / 60) : 300;
+        var pReset = parseTimestampMs(pw.reset_at);
+        if (!pReset && typeof pw.reset_after_seconds === 'number' && pw.reset_after_seconds > 0) {
+          pReset = Date.now() + pw.reset_after_seconds * 1000;
         }
+        primary = buildWindowInfo(formatWindowMinutes(pMins), pw.used_percent, pMins, pReset);
       }
       if (sw && typeof sw.used_percent === 'number') {
-        secondaryPct = Math.max(0, Math.min(100, Math.round(100 - sw.used_percent)));
-        if (typeof sw.limit_window_seconds === 'number') {
-          secondaryLabel = formatWindowMinutes(Math.round(sw.limit_window_seconds / 60));
+        var sMins = typeof sw.limit_window_seconds === 'number' ? Math.round(sw.limit_window_seconds / 60) : 10080;
+        var sReset = parseTimestampMs(sw.reset_at);
+        if (!sReset && typeof sw.reset_after_seconds === 'number' && sw.reset_after_seconds > 0) {
+          sReset = Date.now() + sw.reset_after_seconds * 1000;
         }
+        secondary = buildWindowInfo(formatWindowMinutes(sMins), sw.used_percent, sMins, sReset);
       }
     }
-    if (!plan && primaryPct === null && secondaryPct === null) return null;
+    var credits = null;
+    if (bodyObj.credits && typeof bodyObj.credits === 'object') {
+      credits = {
+        has_credits: Boolean(bodyObj.credits.has_credits),
+        unlimited: Boolean(bodyObj.credits.unlimited),
+        balance: bodyObj.credits.balance !== undefined && bodyObj.credits.balance !== null ? String(bodyObj.credits.balance) : ''
+      };
+    }
+    if (!plan && !primary && !secondary && !credits) return null;
     return {
       plan: normalizePlanLabel(plan),
-      primaryLabel: primaryLabel,
-      primaryPct: primaryPct,
-      secondaryLabel: secondaryLabel,
-      secondaryPct: secondaryPct
+      primary: primary,
+      secondary: secondary,
+      credits: credits,
+      resetCredits: null,
+      fetchedAt: new Date().toISOString(),
+      live: true
     };
   }
 
@@ -250,21 +333,25 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     if (!bodyObj || typeof bodyObj !== 'object') return null;
     var five = bodyObj.five_hour;
     var seven = bodyObj.seven_day;
-    var primaryPct = null;
-    var secondaryPct = null;
+    var primary = null;
+    var secondary = null;
     if (five && typeof five.utilization === 'number') {
-      primaryPct = Math.max(0, Math.min(100, Math.round(100 - five.utilization)));
+      var u5 = five.utilization <= 1 ? five.utilization * 100 : five.utilization;
+      primary = buildWindowInfo('5h', u5, 300, parseTimestampMs(five.resets_at));
     }
     if (seven && typeof seven.utilization === 'number') {
-      secondaryPct = Math.max(0, Math.min(100, Math.round(100 - seven.utilization)));
+      var u7 = seven.utilization <= 1 ? seven.utilization * 100 : seven.utilization;
+      secondary = buildWindowInfo('7d', u7, 10080, parseTimestampMs(seven.resets_at));
     }
-    if (primaryPct === null && secondaryPct === null) return null;
+    if (!primary && !secondary) return null;
     return {
       plan: '',
-      primaryLabel: '5h',
-      primaryPct: primaryPct,
-      secondaryLabel: '7d',
-      secondaryPct: secondaryPct
+      primary: primary,
+      secondary: secondary,
+      credits: null,
+      resetCredits: null,
+      fetchedAt: new Date().toISOString(),
+      live: true
     };
   }
 
@@ -481,43 +568,59 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     return f.requires_sign_in === true || f.next_action === 'sign_in';
   }
 
+  function isRestingFile(f) {
+    return Boolean(f && !f.disabled && f.active_hours && f.active_hours_active === false);
+  }
+
+  function getAccountZone(f) {
+    if (!f) return 'error';
+    if (f.disabled === true) return 'disabled';
+    if (needsSignIn(f)) return 'relogin';
+    if (getActiveCooldowns(f).length > 0) return 'cooldown';
+    if (f.unavailable === true || String(f.status || '').toLowerCase() === 'error' || f.quota_blocked === true) return 'error';
+    if (isRestingFile(f)) return 'resting';
+    return 'ok';
+  }
+
   function isProblemFile(f) {
-    if (!f) return false;
-    if (needsSignIn(f)) return true;
-    if (getActiveCooldowns(f).length > 0) return true;
-    if (f.unavailable === true && !f.disabled) return true;
-    if (String(f.status || '').toLowerCase() === 'error' && !f.disabled) return true;
-    if (f.quota_blocked === true && !f.disabled) return true;
-    return false;
+    var z = getAccountZone(f);
+    return z === 'relogin' || z === 'cooldown' || z === 'error';
   }
 
   function statusSeverity(f) {
-    if (needsSignIn(f)) return 0;
-    if (!f.disabled && (f.unavailable === true || String(f.status || '').toLowerCase() === 'error')) return 1;
-    if (getActiveCooldowns(f).length > 0) return 2;
-    if (f.disabled === true) return 4;
-    return 3;
+    var z = getAccountZone(f);
+    if (z === 'relogin') return 0;
+    if (z === 'error') return 1;
+    if (z === 'cooldown') return 2;
+    if (z === 'resting') return 3;
+    if (z === 'ok') return 4;
+    return 5;
   }
 
   function normalizePlanLabel(raw) {
     var s = String(raw || '').trim();
     if (!s) return '';
-    var lower = s.toLowerCase();
-    if (lower === 'plus' || lower.indexOf('plus') >= 0) return 'Plus';
+    var lower = s.toLowerCase().replace(/[\s_-]+/g, '_');
+    if (lower === 'free') return 'Free';
+    if (lower === 'go' || lower === 'chatgpt_go') return 'Go';
+    if (lower === 'edu_plus' || lower === 'eduplus') return 'Edu Plus';
+    if (lower === 'edu_pro' || lower === 'edupro') return 'Edu Pro';
+    if (lower === 'edu' || lower.indexOf('education') >= 0) return 'Edu';
+    if (lower === 'business' || lower.indexOf('business') >= 0) return 'Business';
     if (lower === 'team' || lower.indexOf('team') >= 0) return 'Team';
+    if (lower === 'enterprise' || lower.indexOf('enterprise') >= 0) return 'Enterprise';
+    if (lower === 'plus' || lower.indexOf('plus') >= 0) return 'Plus';
     if (lower === 'pro' || lower.indexOf('pro') >= 0) return 'Pro';
     if (lower.indexOf('max_20x') >= 0 || lower.indexOf('20x') >= 0) return 'Max 20x';
     if (lower.indexOf('max_5x') >= 0 || lower.indexOf('5x') >= 0) return 'Max 5x';
     if (lower.indexOf('max') >= 0) return 'Max';
     if (lower.indexOf('ultra') >= 0) return 'Ultra';
-    if (lower.indexOf('enterprise') >= 0) return 'Enterprise';
-    if (lower === 'free' || lower.indexOf('free') >= 0) return 'Free';
     return s.length > 14 ? s.slice(0, 14) : s;
   }
 
   function formatWindowMinutes(mins) {
     if (!isFinite(mins) || mins <= 0) return '主窗口';
-    if (mins >= 10000) return '周';
+    if (mins >= 10000) return '7d';
     if (mins >= 1440) return Math.round(mins / 1440) + 'd';
     if (mins >= 60) return Math.round(mins / 60) + 'h';
     return mins + 'm';
@@ -534,18 +637,77 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     return null;
   }
 
+  function getSubscriptionExpiryInfo(f) {
+    if (!f) return null;
+    var raw = f.subscription_expires_at || '';
+    var source = f.subscription_expires_source || '';
+    if (!raw && f.id_token && typeof f.id_token === 'object' && f.id_token.chatgpt_subscription_active_until) {
+      raw = f.id_token.chatgpt_subscription_active_until;
+      source = 'oauth';
+    }
+    if (!raw) return null;
+    var ts = parseTimestampMs(raw);
+    if (!ts) return null;
+    var diffMs = ts - Date.now();
+    var diffDays = diffMs / 86400000;
+    var label = '';
+    var tone = 'neutral';
+    if (diffMs <= 0) {
+      label = '已过期';
+      tone = 'err';
+    } else if (diffDays < 1) {
+      label = '剩 ' + Math.max(1, Math.ceil(diffMs / 3600000)) + 'h';
+      tone = 'err';
+    } else if (diffDays <= 3) {
+      label = '剩 ' + Math.ceil(diffDays) + 'd';
+      tone = 'err';
+    } else if (diffDays <= 7) {
+      label = '剩 ' + Math.ceil(diffDays) + 'd';
+      tone = 'warn';
+    } else {
+      label = '剩 ' + Math.floor(diffDays) + 'd';
+      tone = 'ok';
+    }
+    var d = new Date(ts);
+    var dateStr = d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+    return {
+      ts: ts,
+      raw: String(raw),
+      dateStr: dateStr,
+      source: source || 'oauth',
+      label: label,
+      tone: tone,
+      diffDays: diffDays
+    };
+  }
+
+  function convertServerCodexWindow(w, fallbackLabel, defaultMins) {
+    if (!w || typeof w !== 'object') return null;
+    var used = w.used_percent;
+    if (used === undefined || used === null || !isFinite(Number(used))) return null;
+    var mins = w.window_minutes ? Number(w.window_minutes) : defaultMins;
+    var resetMs = parseTimestampMs(w.reset_at);
+    if (!resetMs && typeof w.reset_after_seconds === 'number' && w.reset_after_seconds > 0) {
+      resetMs = Date.now() + w.reset_after_seconds * 1000;
+    }
+    var lbl = w.label || (mins ? formatWindowMinutes(mins) : fallbackLabel);
+    return buildWindowInfo(lbl, Number(used), mins, resetMs);
+  }
+
   function extractQuotaSummary(f) {
     if (!f) return null;
     var prov = normalizeProvider(f.type || f.provider);
     var authIdx = String(f.auth_index || '');
     var cached = authIdx && state.quotaCache[authIdx] ? state.quotaCache[authIdx] : null;
+    var srv = f.codex_quota && typeof f.codex_quota === 'object' ? f.codex_quota : null;
+    var sig = f.quota && f.quota.signals && typeof f.quota.signals === 'object' ? f.quota.signals : null;
 
     var plan = '';
     if (cached && cached.plan) plan = cached.plan;
+    if (!plan && srv && srv.plan_type) plan = normalizePlanLabel(srv.plan_type);
     if (!plan && f.id_token && typeof f.id_token === 'object') {
       plan = normalizePlanLabel(f.id_token.chatgpt_plan_type || f.id_token.plan_type || '');
     }
-    var sig = f.quota && f.quota.signals && typeof f.quota.signals === 'object' ? f.quota.signals : null;
     if (!plan && sig) {
       plan = normalizePlanLabel(getSignalCI(sig, 'X-Codex-Plan-Type') || getSignalCI(sig, 'plan') || '');
     }
@@ -553,88 +715,92 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       plan = normalizePlanLabel(f.rate_limit_tier || f.organization_type);
     }
 
-    if (cached && (cached.primaryPct !== null || cached.secondaryPct !== null)) {
-      return {
-        plan: plan,
-        primaryLabel: cached.primaryLabel || '5h',
-        primaryPct: cached.primaryPct,
-        secondaryLabel: cached.secondaryLabel || '周',
-        secondaryPct: cached.secondaryPct,
-        live: true
-      };
+    var primary = cached && cached.primary ? cached.primary : null;
+    var secondary = cached && cached.secondary ? cached.secondary : null;
+    var credits = (cached && cached.credits) || (srv && srv.credits) || null;
+    var resetCredits = (cached && cached.resetCredits) || (srv && srv.reset_credits) || null;
+    var fetchedAt = (cached && cached.fetchedAt) || (srv && srv.fetched_at) || '';
+    var live = Boolean((cached && cached.live) || (srv && srv.source === 'wham_usage'));
+
+    if (!primary && srv && srv.primary) {
+      primary = convertServerCodexWindow(srv.primary, '5h', 300);
+    }
+    if (!secondary && srv && srv.secondary) {
+      secondary = convertServerCodexWindow(srv.secondary, '7d', 10080);
     }
 
-    // Passive signal extraction
-    if (sig) {
+    // Fallback to passive signals
+    if (!primary && !secondary && sig) {
       if (prov === 'codex') {
         var pu = parseFloat(getSignalCI(sig, 'X-Codex-Primary-Used-Percent'));
         var su = parseFloat(getSignalCI(sig, 'X-Codex-Secondary-Used-Percent'));
         var pm = parseFloat(getSignalCI(sig, 'X-Codex-Primary-Window-Minutes'));
         var sm = parseFloat(getSignalCI(sig, 'X-Codex-Secondary-Window-Minutes'));
-        var pRem = isFinite(pu) ? Math.max(0, Math.min(100, Math.round(100 - pu))) : null;
-        var sRem = isFinite(su) ? Math.max(0, Math.min(100, Math.round(100 - su))) : null;
-        if (plan || pRem !== null || sRem !== null) {
-          return {
-            plan: plan,
-            primaryLabel: isFinite(pm) ? formatWindowMinutes(pm) : '5h',
-            primaryPct: pRem,
-            secondaryLabel: isFinite(sm) ? formatWindowMinutes(sm) : '周',
-            secondaryPct: sRem,
-            live: false
-          };
+        var pr = parseTimestampMs(getSignalCI(sig, 'X-Codex-Primary-Reset-At'));
+        var sr = parseTimestampMs(getSignalCI(sig, 'X-Codex-Secondary-Reset-At'));
+        if (isFinite(pu)) primary = buildWindowInfo(isFinite(pm) ? formatWindowMinutes(pm) : '5h', pu, isFinite(pm) ? pm : 300, pr);
+        if (isFinite(su)) secondary = buildWindowInfo(isFinite(sm) ? formatWindowMinutes(sm) : '7d', su, isFinite(sm) ? sm : 10080, sr);
+        if (!credits) {
+          var hc = getSignalCI(sig, 'X-Codex-Credits-Has-Credits');
+          var unl = getSignalCI(sig, 'X-Codex-Credits-Unlimited');
+          var bal = getSignalCI(sig, 'X-Codex-Credits-Balance');
+          if (hc !== null || unl !== null || bal !== null) {
+            credits = {
+              has_credits: String(hc).toLowerCase() === 'true',
+              unlimited: String(unl).toLowerCase() === 'true',
+              balance: bal !== null ? String(bal) : ''
+            };
+          }
         }
       } else if (prov === 'claude') {
         var u5 = parseFloat(getSignalCI(sig, 'Anthropic-Ratelimit-Unified-5h-Utilization'));
         var u7 = parseFloat(getSignalCI(sig, 'Anthropic-Ratelimit-Unified-7d-Utilization'));
-        var r5 = isFinite(u5) ? Math.max(0, Math.min(100, Math.round((1 - (u5 > 1 ? u5 / 100 : u5)) * 100))) : null;
-        var r7 = isFinite(u7) ? Math.max(0, Math.min(100, Math.round((1 - (u7 > 1 ? u7 / 100 : u7)) * 100))) : null;
-        if (plan || r5 !== null || r7 !== null) {
-          return {
-            plan: plan,
-            primaryLabel: '5h',
-            primaryPct: r5,
-            secondaryLabel: '7d',
-            secondaryPct: r7,
-            live: false
-          };
-        }
+        if (isFinite(u5)) primary = buildWindowInfo('5h', u5 <= 1 ? u5 * 100 : u5, 300, parseTimestampMs(getSignalCI(sig, 'Anthropic-Ratelimit-Unified-5h-Reset')));
+        if (isFinite(u7)) secondary = buildWindowInfo('7d', u7 <= 1 ? u7 * 100 : u7, 10080, parseTimestampMs(getSignalCI(sig, 'Anthropic-Ratelimit-Unified-7d-Reset')));
       } else if (prov === 'devin') {
         var dr = parseFloat(getSignalCI(sig, 'daily_quota_remaining_percent'));
         var wr = parseFloat(getSignalCI(sig, 'weekly_quota_remaining_percent'));
-        var dRem = isFinite(dr) ? Math.max(0, Math.min(100, Math.round(dr))) : null;
-        var wRem = isFinite(wr) ? Math.max(0, Math.min(100, Math.round(wr))) : null;
-        if (plan || dRem !== null || wRem !== null) {
-          return {
-            plan: plan,
-            primaryLabel: '日',
-            primaryPct: dRem,
-            secondaryLabel: '周',
-            secondaryPct: wRem,
-            live: false
-          };
-        }
+        if (isFinite(dr)) primary = buildWindowInfo('日', 100 - dr, 1440, 0);
+        if (isFinite(wr)) secondary = buildWindowInfo('周', 100 - wr, 10080, 0);
       }
     }
 
-    if (plan) {
-      return { plan: plan, primaryLabel: '', primaryPct: null, secondaryLabel: '', secondaryPct: null, live: false };
-    }
-    return null;
+    if (!plan && !primary && !secondary && !credits && !resetCredits) return null;
+    return {
+      plan: plan,
+      primary: primary,
+      secondary: secondary,
+      primaryLabel: primary ? primary.label : '',
+      primaryPct: primary ? primary.remainingPct : null,
+      secondaryLabel: secondary ? secondary.label : '',
+      secondaryPct: secondary ? secondary.remainingPct : null,
+      credits: credits,
+      resetCredits: resetCredits,
+      fetchedAt: fetchedAt,
+      live: live
+    };
   }
 
   function supportsLiveQuotaProbe(f) {
-    if (!f || isRuntimeOnly(f) || f.disabled || !f.auth_index) return false;
+    if (!f || isRuntimeOnly(f) || f.disabled) return false;
     var p = normalizeProvider(f.type || f.provider);
-    return p === 'codex' || p === 'claude';
+    if (p === 'codex') return Boolean(f.name || f.auth_index);
+    if (p === 'claude') return Boolean(f.auth_index);
+    return false;
   }
 
   function formatDurationShort(sec) {
     if (!isFinite(sec) || sec <= 0) return '0s';
     if (sec < 60) return sec + 's';
     if (sec < 3600) return Math.ceil(sec / 60) + 'm';
-    var h = Math.floor(sec / 3600);
-    var m = Math.round((sec % 3600) / 60);
-    return m > 0 ? (h + 'h' + m + 'm') : (h + 'h');
+    if (sec < 86400) {
+      var h = Math.floor(sec / 3600);
+      var m = Math.round((sec % 3600) / 60);
+      return m > 0 ? (h + 'h' + m + 'm') : (h + 'h');
+    }
+    var d = Math.floor(sec / 86400);
+    var rh = Math.round((sec % 86400) / 3600);
+    return rh > 0 ? (d + 'd' + rh + 'h') : (d + 'd');
   }
 
   function formatRelativeTime(raw) {
@@ -669,6 +835,51 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     return (bytes / 1024).toFixed(1) + ' KB';
   }
 
+  function formatUSD(v) {
+    var n = Number(v || 0);
+    if (!isFinite(n) || n <= 0) return '$0.00';
+    if (n < 0.01) return '$' + n.toFixed(4);
+    if (n < 10) return '$' + n.toFixed(2);
+    return '$' + n.toFixed(1);
+  }
+
+  function formatTokensShort(v) {
+    var n = Number(v || 0);
+    if (!isFinite(n) || n <= 0) return '0';
+    if (n >= 1e9) return (n / 1e9).toFixed(2) + 'B';
+    if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+    if (n >= 1e3) return (n / 1e3).toFixed(1) + 'K';
+    return String(Math.round(n));
+  }
+
+  function formatCreditsBadge(credits) {
+    if (!credits || typeof credits !== 'object') return '';
+    if (credits.unlimited) return '<span class="cpa-afl-chip ok" title="Codex Credits: Unlimited">积分 无限</span>';
+    if (credits.has_credits) {
+      var bal = credits.balance ? String(credits.balance) : '可用';
+      return '<span class="cpa-afl-chip info cpa-afl-mono" title="Codex 额外积分余额">积分 ' + escapeHtml(bal) + '</span>';
+    }
+    return '<span class="cpa-afl-chip muted" title="无 Codex 额外积分">无积分</span>';
+  }
+
+  function formatResetCreditsBadge(rc, key, compact) {
+    if (!rc || typeof rc !== 'object') return '';
+    var cnt = Number(rc.available_count || 0);
+    if (!isFinite(cnt) || cnt <= 0) return '';
+    var earliestMs = 0;
+    if (Array.isArray(rc.credits)) {
+      for (var i = 0; i < rc.credits.length; i++) {
+        var ms = parseTimestampMs(rc.credits[i] && rc.credits[i].expires_at);
+        if (ms > 0 && (earliestMs === 0 || ms < earliestMs)) earliestMs = ms;
+      }
+    }
+    var tip = '可用限流重置券 ' + cnt + ' 张';
+    if (earliestMs > Date.now()) {
+      tip += ' · 最早到期 ' + formatDurationShort(Math.round((earliestMs - Date.now()) / 1000));
+    }
+    return '<span class="cpa-afl-chip warn cpa-afl-mono" title="' + escapeHtml(tip) + '">重置券×' + cnt + '</span>';
+  }
+
   function quotaBarColor(pct) {
     if (pct >= 50) return 'var(--success-color,#1b7d52)';
     if (pct >= 20) return 'var(--quota-medium-color,#e0aa14)';
@@ -690,7 +901,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     setTimeout(function () {
       state.toasts = state.toasts.filter(function (t) { return t.id !== id; });
       renderToasts();
-    }, 2600);
+    }, 3000);
   }
 
   // ---------- API Actions ----------
@@ -714,6 +925,17 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       state.error = err && err.message ? err.message : '加载认证文件失败';
       renderAll();
     });
+  }
+
+  function replaceCredentialInState(updated) {
+    if (!updated || typeof updated !== 'object') return;
+    var uKey = fileKey(updated);
+    for (var i = 0; i < state.files.length; i++) {
+      if ((updated.name && state.files[i].name === updated.name) || (uKey && fileKey(state.files[i]) === uKey)) {
+        state.files[i] = updated;
+        return;
+      }
+    }
   }
 
   function toggleEnableFile(f) {
@@ -772,14 +994,57 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     });
   }
 
+  function verifyLivenessFile(f) {
+    if (!f || isRuntimeOnly(f) || f.disabled) return;
+    var key = fileKey(f);
+    if (state.verifyBusy[key]) return;
+    state.verifyBusy[key] = true;
+    renderAll();
+
+    var payload = { name: f.name };
+    if (f.auth_index) payload.auth_index = f.auth_index;
+    var expectChannel = (normalizeProvider(f.type || f.provider) === 'codex' && f.use_siwc === true) ? 'siwc' : '';
+
+    rawFetch('/v8/management/credentials/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (!resp.ok) {
+          var errMsg = (data && (data.error || data.message)) || ('HTTP ' + resp.status);
+          var ch = (data && data.probe_channel) || expectChannel;
+          state.verifyResults[key] = { ok: false, channel: ch, latencyMs: data && data.latency_ms ? data.latency_ms : 0, error: errMsg };
+          throw new Error(errMsg + (ch ? ' [' + ch.toUpperCase() + ']' : ''));
+        }
+        return data;
+      });
+    }).then(function (data) {
+      var ch = (data && data.probe_channel) || expectChannel || normalizeProvider(f.type || f.provider);
+      var lat = data && typeof data.latency_ms === 'number' ? data.latency_ms : 0;
+      state.verifyResults[key] = { ok: true, channel: ch, latencyMs: lat, error: '' };
+      if (data && data.credential) {
+        replaceCredentialInState(data.credential);
+      }
+      state.dirtyForCardSync = true;
+      addToast('测活通过 · ' + getPrimaryIdentity(f).primary + ' [' + String(ch).toUpperCase() + (lat ? ' ' + lat + 'ms' : '') + ']', 'success');
+      return fetchCredentials(true);
+    }).catch(function (err) {
+      addToast('测活失败: ' + (err.message || err), 'error');
+    }).finally(function () {
+      delete state.verifyBusy[key];
+      renderAll();
+    });
+  }
+
   function resetCooldownFile(f) {
-    if (!f || !f.auth_index) return;
+    if (!f || !f.auth_index) return Promise.resolve(false);
     var idx = String(f.auth_index);
-    if (state.cooldownBusy[idx]) return;
+    if (state.cooldownBusy[idx]) return Promise.resolve(false);
     state.cooldownBusy[idx] = true;
     renderAll();
 
-    rawFetch('/v8/management/routing/cooldown/reset', {
+    return rawFetch('/v8/management/routing/cooldown/reset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({ auth_index: idx })
@@ -787,56 +1052,71 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (!resp.ok) return resp.text().then(function (t) { throw new Error(t || ('HTTP ' + resp.status)); });
       state.dirtyForCardSync = true;
       addToast('已重置 ' + getPrimaryIdentity(f).primary + ' 的冷却状态', 'success');
-      return fetchCredentials(true);
+      return fetchCredentials(true).then(function () { return true; });
     }).catch(function (err) {
       addToast('重置冷却失败: ' + (err.message || err), 'error');
+      return false;
     }).finally(function () {
       delete state.cooldownBusy[idx];
       renderAll();
     });
   }
 
-  function probeLiveQuota(f) {
-    if (!supportsLiveQuotaProbe(f)) return;
-    var authIdx = String(f.auth_index);
-    if (state.quotaBusy[authIdx]) return;
+  function probeLiveQuota(f, silentToast) {
+    if (!supportsLiveQuotaProbe(f)) return Promise.resolve(false);
+    var authIdx = String(f.auth_index || f.name || '');
+    if (state.quotaBusy[authIdx]) return Promise.resolve(false);
     var prov = normalizeProvider(f.type || f.provider);
-    var reqBody = null;
-    if (prov === 'codex') {
-      var headers = {
-        Authorization: 'Bearer $TOKEN$',
-        'Content-Type': 'application/json',
-        'User-Agent': 'codex-tui/0.149.1 (Mac OS 26.5.2; arm64)'
-      };
-      if (f.id_token && f.id_token.chatgpt_account_id) {
-        headers['Chatgpt-Account-Id'] = String(f.id_token.chatgpt_account_id);
-      }
-      reqBody = {
-        auth_index: authIdx,
-        method: 'GET',
-        url: 'https://chatgpt.com/backend-api/wham/usage',
-        header: headers
-      };
-    } else if (prov === 'claude') {
-      reqBody = {
-        auth_index: authIdx,
-        method: 'GET',
-        url: 'https://api.anthropic.com/api/oauth/usage',
-        header: {
-          Authorization: 'Bearer $TOKEN$',
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-          'anthropic-beta': 'oauth-2025-04-20',
-          'User-Agent': 'claude-cli/2.1.280 (external, cli)'
-        }
-      };
-    }
-    if (!reqBody) return;
 
     state.quotaBusy[authIdx] = true;
     renderAll();
 
-    rawFetch('/v8/management/requests/api-call', {
+    if (prov === 'codex') {
+      var payload = { name: f.name };
+      if (f.auth_index) payload.auth_index = f.auth_index;
+      return rawFetch('/v8/management/credentials/codex-quota/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(payload)
+      }).then(function (resp) {
+        return resp.json().catch(function () { return {}; }).then(function (data) {
+          if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+          return data;
+        });
+      }).then(function (data) {
+        if (data && data.credential) {
+          replaceCredentialInState(data.credential);
+        }
+        if (f.auth_index) delete state.quotaCache[String(f.auth_index)];
+        if (!silentToast) {
+          var warn = data && data.warning ? (' (' + data.warning + ')') : '';
+          addToast('已刷新 ' + getPrimaryIdentity(f).primary + ' 配额与积分' + warn, 'success');
+        }
+        return true;
+      }).catch(function (err) {
+        if (!silentToast) addToast('刷新配额失败: ' + (err.message || err), 'error');
+        return false;
+      }).finally(function () {
+        delete state.quotaBusy[authIdx];
+        renderAll();
+      });
+    }
+
+    // Claude live quota probe via api-call
+    var reqBody = {
+      auth_index: String(f.auth_index),
+      method: 'GET',
+      url: 'https://api.anthropic.com/api/oauth/usage',
+      header: {
+        Authorization: 'Bearer $TOKEN$',
+        'Content-Type': 'application/json',
+        Accept: 'application/json',
+        'anthropic-beta': 'oauth-2025-04-20',
+        'User-Agent': 'claude-cli/2.1.280 (external, cli)'
+      }
+    };
+
+    return rawFetch('/v8/management/requests/api-call', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify(reqBody)
@@ -848,14 +1128,49 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         throw new Error('上游返回 ' + (data ? data.status_code : '异常'));
       }
       var parsed = typeof data.body === 'string' ? JSON.parse(data.body) : data.body;
-      var q = prov === 'codex' ? parseCodexQuotaBody(parsed) : parseClaudeQuotaBody(parsed);
+      var q = parseClaudeQuotaBody(parsed);
       if (!q) throw new Error('未解析到配额窗口');
-      state.quotaCache[authIdx] = q;
-      addToast('已更新 ' + getPrimaryIdentity(f).primary + ' 配额', 'success');
+      state.quotaCache[String(f.auth_index)] = q;
+      if (!silentToast) addToast('已更新 ' + getPrimaryIdentity(f).primary + ' 配额', 'success');
+      return true;
     }).catch(function (err) {
-      addToast('查询配额失败: ' + (err.message || err), 'error');
+      if (!silentToast) addToast('查询配额失败: ' + (err.message || err), 'error');
+      return false;
     }).finally(function () {
       delete state.quotaBusy[authIdx];
+      renderAll();
+    });
+  }
+
+  function consumeResetCreditFile(f) {
+    if (!f) return;
+    var key = fileKey(f);
+    if (state.resetCreditBusy[key]) return;
+    state.resetCreditBusy[key] = true;
+    renderAll();
+
+    var payload = { name: f.name };
+    if (f.auth_index) payload.auth_index = f.auth_index;
+
+    rawFetch('/v8/management/credentials/codex-quota/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (data) {
+        if (!resp.ok) throw new Error((data && data.error) || ('HTTP ' + resp.status));
+        return data;
+      });
+    }).then(function (data) {
+      if (data && data.credential) replaceCredentialInState(data.credential);
+      if (f.auth_index) delete state.quotaCache[String(f.auth_index)];
+      state.dirtyForCardSync = true;
+      addToast('已为 ' + getPrimaryIdentity(f).primary + ' 使用 1 张重置券并清除冷却', 'success');
+      return fetchCredentials(true);
+    }).catch(function (err) {
+      addToast('使用重置券失败: ' + (err.message || err), 'error');
+    }).finally(function () {
+      delete state.resetCreditBusy[key];
       renderAll();
     });
   }
@@ -933,40 +1248,88 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     });
   }
 
+  function runWithConcurrency(items, limit, worker) {
+    var idx = 0;
+    var ok = 0;
+    var fail = 0;
+    function next() {
+      if (idx >= items.length) return Promise.resolve();
+      var current = items[idx++];
+      return Promise.resolve().then(function () { return worker(current); }).then(function (res) {
+        if (res === false) fail++;
+        else ok++;
+      }).catch(function () {
+        fail++;
+      }).then(next);
+    }
+    var runners = [];
+    var n = Math.min(limit, items.length);
+    for (var i = 0; i < n; i++) runners.push(next());
+    return Promise.all(runners).then(function () { return { ok: ok, fail: fail }; });
+  }
+
   function batchToggleStatus(names, nextDisabled) {
     if (!names || !names.length || state.batchBusy) return;
     state.batchBusy = true;
     renderAll();
-    var okCount = 0;
-    var failCount = 0;
-    var seq = Promise.resolve();
-    names.forEach(function (name) {
-      seq = seq.then(function () {
-        var f = findFileByName(name);
-        if (!f || isRuntimeOnly(f) || f.disabled === nextDisabled) return;
-        var payload = { name: f.name, disabled: nextDisabled };
-        if (f.auth_index) payload.auth_index = f.auth_index;
-        return rawFetch('/v8/management/credentials/status', {
-          method: 'PATCH',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-          body: JSON.stringify(payload)
-        }).then(function (resp) {
-          if (!resp.ok) throw new Error('HTTP ' + resp.status);
-          f.disabled = nextDisabled;
-          okCount++;
-        }).catch(function () {
-          failCount++;
-        });
+    runWithConcurrency(names, 3, function (name) {
+      var f = findFileByName(name);
+      if (!f || isRuntimeOnly(f) || f.disabled === nextDisabled) return true;
+      var payload = { name: f.name, disabled: nextDisabled };
+      if (f.auth_index) payload.auth_index = f.auth_index;
+      return rawFetch('/v8/management/credentials/status', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(payload)
+      }).then(function (resp) {
+        if (!resp.ok) return false;
+        f.disabled = nextDisabled;
+        return true;
       });
-    });
-    seq.then(function () {
+    }).then(function (res) {
       state.dirtyForCardSync = true;
       var verb = nextDisabled ? '禁用' : '启用';
-      if (failCount > 0) {
-        addToast('批量' + verb + '完成：成功 ' + okCount + '，失败 ' + failCount, 'warning');
-      } else {
-        addToast('已批量' + verb + ' ' + okCount + ' 个账号', 'success');
-      }
+      if (res.fail > 0) addToast('批量' + verb + '完成：成功 ' + res.ok + '，失败 ' + res.fail, 'warning');
+      else addToast('已批量' + verb + ' ' + res.ok + ' 个账号', 'success');
+      return fetchCredentials(true);
+    }).finally(function () {
+      state.batchBusy = false;
+      renderAll();
+    });
+  }
+
+  function batchResetCooldown(names) {
+    if (!names || !names.length || state.batchBusy) return;
+    var targets = names.map(findFileByName).filter(function (f) { return f && f.auth_index; });
+    if (!targets.length) { addToast('所选账号无可用 auth_index', 'warning'); return; }
+    state.batchBusy = true;
+    renderAll();
+    runWithConcurrency(targets, 3, function (f) {
+      return rawFetch('/v8/management/routing/cooldown/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ auth_index: String(f.auth_index) })
+      }).then(function (resp) { return resp.ok; });
+    }).then(function (res) {
+      state.dirtyForCardSync = true;
+      addToast('批量重置冷却：成功 ' + res.ok + (res.fail > 0 ? ('，失败 ' + res.fail) : ''), res.fail > 0 ? 'warning' : 'success');
+      return fetchCredentials(true);
+    }).finally(function () {
+      state.batchBusy = false;
+      renderAll();
+    });
+  }
+
+  function batchProbeQuota(names) {
+    if (!names || !names.length || state.batchBusy) return;
+    var targets = names.map(findFileByName).filter(function (f) { return f && supportsLiveQuotaProbe(f); });
+    if (!targets.length) { addToast('所选账号中没有支持配额查询的 Codex/Claude 账号', 'warning'); return; }
+    state.batchBusy = true;
+    renderAll();
+    runWithConcurrency(targets, 3, function (f) {
+      return probeLiveQuota(f, true);
+    }).then(function (res) {
+      addToast('批量查配额完成：成功 ' + res.ok + (res.fail > 0 ? ('，失败 ' + res.fail) : ''), res.fail > 0 ? 'warning' : 'success');
       return fetchCredentials(true);
     }).finally(function () {
       state.batchBusy = false;
@@ -1003,6 +1366,8 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
   }
 
   function openEditModal(f) {
+    var ah = f.active_hours && typeof f.active_hours === 'object' ? f.active_hours : null;
+    var subExp = f.subscription_expires_source === 'manual' && f.subscription_expires_at ? String(f.subscription_expires_at) : '';
     state.modal = {
       type: 'edit',
       file: f,
@@ -1010,11 +1375,17 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       saving: false,
       error: '',
       form: {
-        prefix: '',
+        prefix: typeof f.prefix === 'string' ? f.prefix : '',
         proxy_url: '',
         priority: f.priority !== undefined && f.priority !== null ? String(f.priority) : '',
         weight: f.weight !== undefined && f.weight !== null ? String(f.weight) : '',
-        note: typeof f.note === 'string' ? f.note : ''
+        note: typeof f.note === 'string' ? f.note : '',
+        max_concurrency: typeof f.max_concurrency === 'number' && f.max_concurrency > 0 ? String(f.max_concurrency) : '',
+        max_rpm: typeof f.max_rpm === 'number' && f.max_rpm > 0 ? String(f.max_rpm) : '',
+        active_hours_start: ah && ah.start ? String(ah.start) : '',
+        active_hours_end: ah && ah.end ? String(ah.end) : '',
+        active_hours_tz: ah && ah.timezone ? String(ah.timezone) : '',
+        subscription_expires_at: subExp
       }
     };
     renderModal();
@@ -1022,16 +1393,28 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (!state.modal || state.modal.type !== 'edit' || state.modal.file.name !== f.name) return;
       state.modal.loading = false;
       if (jsonData && typeof jsonData === 'object') {
-        state.modal.form.prefix = typeof jsonData.prefix === 'string' ? jsonData.prefix : '';
-        state.modal.form.proxy_url = typeof jsonData.proxy_url === 'string' ? jsonData.proxy_url : '';
+        if (typeof jsonData.prefix === 'string') state.modal.form.prefix = jsonData.prefix;
+        if (typeof jsonData.proxy_url === 'string') state.modal.form.proxy_url = jsonData.proxy_url;
         if (jsonData.priority !== undefined && jsonData.priority !== null && String(jsonData.priority) !== '') {
           state.modal.form.priority = String(jsonData.priority);
         }
         if (jsonData.weight !== undefined && jsonData.weight !== null && String(jsonData.weight) !== '') {
           state.modal.form.weight = String(jsonData.weight);
         }
-        if (typeof jsonData.note === 'string') {
-          state.modal.form.note = jsonData.note;
+        if (typeof jsonData.note === 'string') state.modal.form.note = jsonData.note;
+        if (jsonData.max_concurrency !== undefined && jsonData.max_concurrency !== null && Number(jsonData.max_concurrency) > 0) {
+          state.modal.form.max_concurrency = String(jsonData.max_concurrency);
+        }
+        if (jsonData.max_rpm !== undefined && jsonData.max_rpm !== null && Number(jsonData.max_rpm) > 0) {
+          state.modal.form.max_rpm = String(jsonData.max_rpm);
+        }
+        if (jsonData.active_hours && typeof jsonData.active_hours === 'object') {
+          state.modal.form.active_hours_start = String(jsonData.active_hours.start || '');
+          state.modal.form.active_hours_end = String(jsonData.active_hours.end || '');
+          state.modal.form.active_hours_tz = String(jsonData.active_hours.timezone || '');
+        }
+        if (typeof jsonData.subscription_expires_at === 'string') {
+          state.modal.form.subscription_expires_at = jsonData.subscription_expires_at;
         }
       }
       renderModal();
@@ -1046,31 +1429,57 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       name: f.name,
       prefix: String(form.prefix || '').trim(),
       proxy_url: String(form.proxy_url || '').trim(),
-      note: String(form.note || '').trim()
+      note: String(form.note || '').trim(),
+      subscription_expires_at: String(form.subscription_expires_at || '').trim()
     };
+
     var pStr = String(form.priority || '').trim();
     if (pStr === '') {
       payload.priority = null;
     } else {
       var pNum = parseInt(pStr, 10);
-      if (isNaN(pNum)) {
-        state.modal.error = '优先级必须为整数';
-        renderModal();
-        return;
-      }
+      if (isNaN(pNum)) { state.modal.error = '优先级必须为整数'; renderModal(); return; }
       payload.priority = pNum;
     }
+
     var wStr = String(form.weight || '').trim();
     if (wStr === '') {
       payload.weight = null;
     } else {
       var wNum = parseInt(wStr, 10);
-      if (isNaN(wNum) || wNum < 1) {
-        state.modal.error = '权重必须为正整数';
-        renderModal();
-        return;
-      }
+      if (isNaN(wNum) || wNum < 1) { state.modal.error = '权重必须为正整数'; renderModal(); return; }
       payload.weight = wNum;
+    }
+
+    var mcStr = String(form.max_concurrency || '').trim();
+    if (mcStr === '') {
+      payload.max_concurrency = null;
+    } else {
+      var mcNum = parseInt(mcStr, 10);
+      if (isNaN(mcNum) || mcNum < 0) { state.modal.error = '最大并发必须为非负整数'; renderModal(); return; }
+      payload.max_concurrency = mcNum === 0 ? null : mcNum;
+    }
+
+    var mrStr = String(form.max_rpm || '').trim();
+    if (mrStr === '') {
+      payload.max_rpm = null;
+    } else {
+      var mrNum = parseInt(mrStr, 10);
+      if (isNaN(mrNum) || mrNum < 0) { state.modal.error = '最大 RPM 必须为非负整数'; renderModal(); return; }
+      payload.max_rpm = mrNum === 0 ? null : mrNum;
+    }
+
+    var ahStart = String(form.active_hours_start || '').trim();
+    var ahEnd = String(form.active_hours_end || '').trim();
+    var ahTz = String(form.active_hours_tz || '').trim();
+    if (!ahStart && !ahEnd) {
+      payload.active_hours = null;
+    } else if (!ahStart || !ahEnd) {
+      state.modal.error = '活跃时段需同时填写开始和结束时间 (HH:MM)';
+      renderModal();
+      return;
+    } else {
+      payload.active_hours = { start: ahStart, end: ahEnd, timezone: ahTz || 'UTC' };
     }
 
     state.modal.saving = true;
@@ -1160,7 +1569,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     return out;
   }
 
-  function getFilteredAndSorted() {
+  function getBaseFilteredFiles() {
     var q = state.search.trim().toLowerCase();
     var list = [];
     for (var i = 0; i < state.files.length; i++) {
@@ -1174,6 +1583,8 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (state.providerFilter !== 'all' && prov !== state.providerFilter) continue;
 
       if (q) {
+        var orgTitle = f.id_token && f.id_token.organization_title ? f.id_token.organization_title : '';
+        var planType = f.id_token && f.id_token.plan_type ? f.id_token.plan_type : (f.codex_quota && f.codex_quota.plan_type ? f.codex_quota.plan_type : '');
         var hay = [
           f.email || '',
           f.account || '',
@@ -1182,23 +1593,34 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
           f.note || '',
           f.provider || '',
           f.type || '',
-          f.project_id || ''
+          f.project_id || '',
+          f.prefix || '',
+          f.proxy_label || '',
+          orgTitle,
+          planType,
+          f.subscription_expires_at || ''
         ].join(' ').toLowerCase();
         if (hay.indexOf(q) < 0) continue;
       }
       list.push(f);
     }
+    return list;
+  }
+
+  function getFilteredAndSorted() {
+    var base = getBaseFilteredFiles();
+    var list = state.zoneFilter === 'all' ? base : base.filter(function (f) { return getAccountZone(f) === state.zoneFilter; });
 
     var dir = state.sortDir === 'desc' ? -1 : 1;
+    var cmpName = function (a, b) {
+      return getPrimaryIdentity(a).primary.toLowerCase().localeCompare(getPrimaryIdentity(b).primary.toLowerCase());
+    };
     if (state.sortKey === 'az') {
-      list.sort(function (a, b) {
-        return getPrimaryIdentity(a).primary.toLowerCase().localeCompare(getPrimaryIdentity(b).primary.toLowerCase()) * dir;
-      });
+      list.sort(function (a, b) { return cmpName(a, b) * dir; });
     } else if (state.sortKey === 'problem') {
       list.sort(function (a, b) {
         var diff = statusSeverity(a) - statusSeverity(b);
-        if (diff !== 0) return diff * dir;
-        return getPrimaryIdentity(a).primary.toLowerCase().localeCompare(getPrimaryIdentity(b).primary.toLowerCase());
+        return diff !== 0 ? diff * dir : cmpName(a, b);
       });
     } else if (state.sortKey === 'priority') {
       list.sort(function (a, b) {
@@ -1208,16 +1630,55 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         var wa = typeof a.weight === 'number' ? a.weight : 1;
         var wb = typeof b.weight === 'number' ? b.weight : 1;
         if (wa !== wb) return (wb - wa) * dir;
-        return getPrimaryIdentity(a).primary.toLowerCase().localeCompare(getPrimaryIdentity(b).primary.toLowerCase());
+        return cmpName(a, b);
       });
     } else if (state.sortKey === 'quota') {
       list.sort(function (a, b) {
         var qa = extractQuotaSummary(a);
         var qb = extractQuotaSummary(b);
-        var va = qa && qa.primaryPct !== null ? qa.primaryPct : -1;
-        var vb = qb && qb.primaryPct !== null ? qb.primaryPct : -1;
-        if (va !== vb) return (vb - va) * dir;
-        return getPrimaryIdentity(a).primary.toLowerCase().localeCompare(getPrimaryIdentity(b).primary.toLowerCase());
+        var va = qa && qa.primaryPct !== null ? qa.primaryPct : (qa && qa.secondaryPct !== null ? qa.secondaryPct : -1);
+        var vb = qb && qb.primaryPct !== null ? qb.primaryPct : (qb && qb.secondaryPct !== null ? qb.secondaryPct : -1);
+        return va !== vb ? (vb - va) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'expiry') {
+      list.sort(function (a, b) {
+        var ea = getSubscriptionExpiryInfo(a);
+        var eb = getSubscriptionExpiryInfo(b);
+        var va = ea ? ea.ts : 9e15;
+        var vb = eb ? eb.ts : 9e15;
+        return va !== vb ? (va - vb) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'reset') {
+      list.sort(function (a, b) {
+        var qa = extractQuotaSummary(a);
+        var qb = extractQuotaSummary(b);
+        var ca = qa && qa.resetCredits ? Number(qa.resetCredits.available_count || 0) : 0;
+        var cb = qb && qb.resetCredits ? Number(qb.resetCredits.available_count || 0) : 0;
+        return ca !== cb ? (cb - ca) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'inflight') {
+      list.sort(function (a, b) {
+        var va = Number(a.in_flight || 0);
+        var vb = Number(b.in_flight || 0);
+        return va !== vb ? (vb - va) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'today') {
+      list.sort(function (a, b) {
+        var va = a.usage_summary && a.usage_summary.today ? Number(a.usage_summary.today.requests || 0) : 0;
+        var vb = b.usage_summary && b.usage_summary.today ? Number(b.usage_summary.today.requests || 0) : 0;
+        return va !== vb ? (vb - va) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'spend') {
+      list.sort(function (a, b) {
+        var va = a.usage_summary && a.usage_summary.window_7d ? Number(a.usage_summary.window_7d.cost_usd || 0) : 0;
+        var vb = b.usage_summary && b.usage_summary.window_7d ? Number(b.usage_summary.window_7d.cost_usd || 0) : 0;
+        return va !== vb ? (vb - va) * dir : cmpName(a, b);
+      });
+    } else if (state.sortKey === 'total') {
+      list.sort(function (a, b) {
+        var va = a.usage_summary && a.usage_summary.lifetime ? Number(a.usage_summary.lifetime.cost_usd || 0) : 0;
+        var vb = b.usage_summary && b.usage_summary.lifetime ? Number(b.usage_summary.lifetime.cost_usd || 0) : 0;
+        return va !== vb ? (vb - va) * dir : cmpName(a, b);
       });
     } else if (state.sortKey === 'updated') {
       list.sort(function (a, b) {
@@ -1243,15 +1704,35 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '.cpa-afl-view-btn:hover:not(.active){color:var(--text-primary,#16161a);}',
       '.cpa-afl-view-btn.active{background:var(--floating-surface,var(--bg-primary,#fbfaf6));color:var(--text-primary,#16161a);font-weight:650;box-shadow:var(--shadow,0 1px 2px rgba(0,0,0,.08));}',
       '.cpa-afl-root{display:flex;flex-direction:column;gap:0;border:1px solid var(--border-color,#e0dcd2);border-radius:14px;background:var(--bg-primary,#fbfaf6);min-width:0;overflow:visible;}',
-      '.cpa-afl-subbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);border-radius:14px 14px 0 0;font-size:12px;color:var(--text-secondary,#4d4c52);}',
+      '.cpa-afl-pulse{display:grid;grid-template-columns:minmax(220px,1.4fr) minmax(170px,1fr) minmax(220px,1.2fr);gap:12px;padding:10px 14px;border-bottom:1px solid var(--border-color,#e0dcd2);background:var(--bg-primary,#fbfaf6);border-radius:14px 14px 0 0;font-size:12px;}',
+      '@media (max-width:960px){.cpa-afl-pulse{grid-template-columns:1fr;}}',
+      '.cpa-afl-pulse-box{display:flex;flex-direction:column;gap:6px;min-width:0;}',
+      '.cpa-afl-pulse-title{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11.5px;font-weight:650;color:var(--text-tertiary,#6a6970);}',
+      '.cpa-afl-zone-bar{display:flex;height:7px;border-radius:9999px;overflow:hidden;background:var(--bg-tertiary,#e9e6de);gap:1px;}',
+      '.cpa-afl-zone-seg{height:100%;cursor:pointer;transition:opacity .15s;}',
+      '.cpa-afl-zone-seg:hover{opacity:.82;}',
+      '.cpa-afl-zone-chips{display:flex;align-items:center;gap:5px;flex-wrap:wrap;}',
+      '.cpa-afl-zone-chip{display:inline-flex;align-items:center;gap:4px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-secondary,#4d4c52);border-radius:9999px;padding:1px 7px;font-size:11px;font-weight:550;cursor:pointer;white-space:nowrap;}',
+      '.cpa-afl-zone-chip.active{border-color:var(--primary-color,#0e3f66);background:var(--primary-8,rgba(14,63,102,.12));color:var(--text-primary,#16161a);font-weight:650;}',
+      '.cpa-afl-hist{display:grid;grid-template-columns:repeat(5,1fr);gap:4px;align-items:end;height:28px;}',
+      '.cpa-afl-hist-col{display:flex;flex-direction:column;align-items:center;gap:2px;height:100%;justify-content:flex-end;}',
+      '.cpa-afl-hist-bar{width:100%;border-radius:3px 3px 1px 1px;min-height:2px;transition:height .2s;}',
+      '.cpa-afl-hist-lbl{font-size:10px;color:var(--text-tertiary,#6a6970);line-height:1;}',
+      '.cpa-afl-kpis{display:grid;grid-template-columns:repeat(3,1fr);gap:6px;}',
+      '.cpa-afl-kpi{padding:5px 8px;border-radius:8px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);display:flex;flex-direction:column;gap:1px;min-width:0;}',
+      '.cpa-afl-kpi-k{font-size:10.5px;color:var(--text-tertiary,#6a6970);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.cpa-afl-kpi-v{font-size:13px;font-weight:700;color:var(--text-primary,#16161a);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.cpa-afl-kpi-sub{font-size:10.5px;color:var(--text-secondary,#4d4c52);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}',
+      '.cpa-afl-subbar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 14px;border-bottom:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);font-size:12px;color:var(--text-secondary,#4d4c52);}',
       '.cpa-afl-subbar-group{display:flex;align-items:center;gap:8px;flex-wrap:wrap;}',
+      '.cpa-afl-select{border:1px solid var(--border-color,#e0dcd2);background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);border-radius:8px;padding:3px 8px;font-size:12px;font-weight:550;cursor:pointer;}',
       '.cpa-afl-pill-group{display:inline-flex;align-items:center;gap:2px;padding:2px;border-radius:8px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-tertiary,#e9e6de);}',
       '.cpa-afl-pill{border:0;background:transparent;color:var(--text-secondary,#4d4c52);padding:3px 8px;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;white-space:nowrap;}',
       '.cpa-afl-pill.active{background:var(--floating-surface,var(--bg-primary,#fbfaf6));color:var(--text-primary,#16161a);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.08);}',
       '.cpa-afl-col-wrap{position:relative;}',
       '.cpa-afl-col-btn{display:inline-flex;align-items:center;gap:5px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-primary,#fbfaf6);color:var(--text-secondary,#4d4c52);border-radius:8px;padding:4px 9px;font-size:12px;font-weight:550;cursor:pointer;}',
       '.cpa-afl-col-btn:hover{color:var(--text-primary,#16161a);border-color:var(--border-hover,#bdb7aa);}',
-      '.cpa-afl-col-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:40;min-width:176px;padding:10px 12px;border-radius:12px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 12px 28px rgba(0,0,0,.16));display:flex;flex-direction:column;gap:8px;}',
+      '.cpa-afl-col-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:40;min-width:190px;padding:10px 12px;border-radius:12px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 12px 28px rgba(0,0,0,.16));display:flex;flex-direction:column;gap:8px;}',
       '.cpa-afl-col-item{display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:var(--text-primary,#16161a);cursor:pointer;user-select:none;}',
       '.cpa-afl-table-wrap{width:100%;overflow-x:auto;}',
       '.cpa-afl-table{width:100%;border-collapse:separate;border-spacing:0;font-size:12.5px;}',
@@ -1265,6 +1746,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '.cpa-afl-table tbody tr.cpa-afl-row.is-disabled td:not(.no-dim){opacity:.55;}',
       '.cpa-afl-table tbody tr.cpa-afl-row td{border-bottom:1px solid var(--border-color,#e0dcd2);padding:9px 10px;vertical-align:middle;}',
       '.cpa-afl-table.is-compact tbody tr.cpa-afl-row td{padding:5px 10px;}',
+      '.cpa-afl-grp-row td{background:var(--bg-tertiary,#e9e6de);border-bottom:1px solid var(--border-color,#e0dcd2);padding:6px 12px;font-size:12px;font-weight:650;color:var(--text-primary,#16161a);cursor:pointer;}',
       '.cpa-afl-table thead th.sticky-right,.cpa-afl-table tbody td.sticky-right{position:sticky;right:0;z-index:10;box-shadow:-8px 0 12px -10px rgba(0,0,0,.18);}',
       '.cpa-afl-table thead th.sticky-right{z-index:15;background:var(--bg-secondary,#efece5);}',
       '.cpa-afl-table tbody td.sticky-right{background:inherit;}',
@@ -1275,52 +1757,65 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '.cpa-afl-chk{width:15px;height:15px;accent-color:var(--primary-color,#0e3f66);cursor:pointer;margin:0;}',
       '.cpa-afl-exp-btn{width:22px;height:22px;border:0;border-radius:6px;background:transparent;color:var(--text-tertiary,#6a6970);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;transition:background-color .12s,color .12s;}',
       '.cpa-afl-exp-btn:hover{background:var(--bg-tertiary,#e9e6de);color:var(--text-primary,#16161a);}',
-      '.cpa-afl-id-cell{min-width:220px;max-width:360px;}',
-      '.cpa-afl-id-top{display:flex;align-items:center;gap:6px;min-width:0;}',
+      '.cpa-afl-id-cell{min-width:240px;max-width:390px;}',
+      '.cpa-afl-id-top{display:flex;align-items:center;gap:5px;min-width:0;flex-wrap:nowrap;}',
       '.cpa-afl-badge{display:inline-flex;align-items:center;padding:2px 6px;border-radius:6px;border:1px solid transparent;font-size:11.5px;font-weight:600;line-height:1.15;flex-shrink:0;}',
+      '.cpa-afl-chip{display:inline-flex;align-items:center;gap:3px;padding:1px 5px;border-radius:5px;font-size:10.5px;font-weight:600;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-secondary,#4d4c52);white-space:nowrap;flex-shrink:0;}',
+      '.cpa-afl-chip.ok{background:var(--success-badge-bg,#1b7d521a);color:var(--success-badge-text,#165f3f);border-color:var(--success-badge-border,#1b7d5252);}',
+      '.cpa-afl-chip.warn{background:var(--warning-bg,#b453091a);color:var(--warning-text,#8a4005);border-color:var(--warning-border,#b4530952);}',
+      '.cpa-afl-chip.err{background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);border-color:var(--failure-badge-border,#c43a2c52);}',
+      '.cpa-afl-chip.info{background:rgba(14,116,144,.12);color:#0e7490;border-color:rgba(14,116,144,.32);}',
+      '.cpa-afl-chip.muted{background:var(--bg-tertiary,#e9e6de);color:var(--text-tertiary,#6a6970);border-color:var(--border-color,#e0dcd2);}',
+      '.cpa-afl-chip.clickable{cursor:pointer;}',
       '.cpa-afl-account{font-size:13px;font-weight:600;color:var(--text-primary,#16161a);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
       '.cpa-afl-mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-variant-numeric:tabular-nums;}',
-      '.cpa-afl-subline{display:flex;align-items:center;gap:5px;margin-top:2px;font-size:12px;color:var(--text-tertiary,#6a6970);min-width:0;}',
-      '.cpa-afl-filename{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
-      '.cpa-afl-note-inline{color:var(--text-secondary,#4d4c52);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}',
+      '.cpa-afl-subline{display:flex;align-items:center;gap:5px;margin-top:3px;font-size:11.5px;color:var(--text-tertiary,#6a6970);min-width:0;flex-wrap:wrap;}',
+      '.cpa-afl-filename{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:190px;}',
+      '.cpa-afl-note-inline{color:var(--text-secondary,#4d4c52);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px;}',
       '.cpa-afl-status-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:9999px;font-size:12px;font-weight:600;border:1px solid transparent;white-space:nowrap;}',
       '.cpa-afl-status-pill.ok{color:var(--text-primary,#16161a);background:transparent;padding-left:0;}',
       '.cpa-afl-status-pill.warn{background:var(--warning-bg,#b453091a);color:var(--warning-text,#8a4005);border-color:var(--warning-border,#b4530952);}',
       '.cpa-afl-status-pill.err{background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);border-color:var(--failure-badge-border,#c43a2c52);}',
+      '.cpa-afl-status-pill.rest{background:rgba(99,102,241,.12);color:#4f46e5;border-color:rgba(99,102,241,.32);}',
       '.cpa-afl-status-pill.muted{background:var(--bg-tertiary,#e9e6de);color:var(--text-tertiary,#6a6970);border-color:var(--border-color,#e0dcd2);}',
       '.cpa-afl-dot{width:7px;height:7px;border-radius:9999px;flex-shrink:0;}',
       '.cpa-afl-link-btn{border:0;background:transparent;color:var(--primary-color,#0e3f66);font-size:12px;font-weight:600;cursor:pointer;padding:1px 3px;text-decoration:underline;text-underline-offset:2px;}',
       '.cpa-afl-siwc-tag{display:inline-flex;align-items:center;margin-top:3px;padding:1px 5px;border-radius:5px;font-size:11px;font-weight:600;border:1px solid var(--border-color,#e0dcd2);}',
       '.cpa-afl-siwc-tag.ok{background:var(--success-badge-bg,#1b7d521a);color:var(--success-badge-text,#165f3f);border-color:var(--success-badge-border,#1b7d5252);}',
       '.cpa-afl-siwc-tag.err{background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);border-color:var(--failure-badge-border,#c43a2c52);}',
-      '.cpa-afl-quota-box{min-width:154px;max-width:196px;display:flex;flex-direction:column;gap:4px;}',
-      '.cpa-afl-quota-head{display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:12px;}',
-      '.cpa-afl-plan-chip{padding:1px 6px;border-radius:5px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);color:var(--text-primary,#16161a);font-size:11.5px;font-weight:600;white-space:nowrap;}',
+      '.cpa-afl-quota-box{min-width:176px;max-width:236px;display:flex;flex-direction:column;gap:4px;}',
+      '.cpa-afl-quota-head{display:flex;align-items:center;justify-content:space-between;gap:5px;font-size:12px;}',
+      '.cpa-afl-plan-chip{padding:1px 6px;border-radius:5px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);color:var(--text-primary,#16161a);font-size:11px;font-weight:650;white-space:nowrap;flex-shrink:0;}',
       '.cpa-afl-quota-bars{display:grid;grid-template-columns:1fr 1fr;gap:5px;}',
-      '.cpa-afl-quota-track{height:5px;border-radius:9999px;background:var(--bg-tertiary,#e9e6de);overflow:hidden;}',
+      '.cpa-afl-quota-track{position:relative;height:5px;border-radius:9999px;background:var(--bg-tertiary,#e9e6de);overflow:visible;}',
       '.cpa-afl-quota-fill{height:100%;border-radius:9999px;transition:width .2s ease;}',
+      '.cpa-afl-time-tick{position:absolute;top:-2px;bottom:-2px;width:2px;background:var(--text-primary,#16161a);border-radius:1px;opacity:.75;pointer-events:none;}',
+      '.cpa-afl-load-cell{display:flex;flex-direction:column;gap:3px;min-width:128px;}',
       '.cpa-afl-health{display:inline-flex;align-items:center;gap:8px;}',
       '.cpa-afl-bars{display:inline-flex;align-items:flex-end;gap:2px;height:16px;}',
       '.cpa-afl-bar{width:3px;border-radius:1px;}',
       '.cpa-afl-sched-chip{display:inline-flex;align-items:center;padding:2px 6px;border-radius:6px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);color:var(--text-primary,#16161a);font-size:12px;}',
-      '.cpa-afl-actions{display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;}',
+      '.cpa-afl-actions{display:inline-flex;align-items:center;justify-content:flex-end;gap:4px;}',
       '.cpa-afl-switch{position:relative;display:inline-flex;align-items:center;width:34px;height:19px;border-radius:9999px;border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-tertiary,#e9e6de);cursor:pointer;padding:0;margin-right:4px;transition:background-color .15s,border-color .15s;flex-shrink:0;}',
       '.cpa-afl-switch[aria-checked="true"]{background:var(--primary-solid,#0e3f66);border-color:var(--primary-solid,#0e3f66);}',
       '.cpa-afl-switch:disabled{opacity:.5;cursor:not-allowed;}',
       '.cpa-afl-switch-thumb{width:13px;height:13px;border-radius:9999px;background:var(--primary-contrast,#fff);transform:translateX(2px);transition:transform .15s;box-shadow:0 1px 2px rgba(0,0,0,.22);}',
       '.cpa-afl-switch[aria-checked="true"] .cpa-afl-switch-thumb{transform:translateX(17px);}',
-      '.cpa-afl-icon-btn{width:28px;height:28px;border-radius:7px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-primary,#16161a);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:background-color .12s,border-color .12s;}',
+      '.cpa-afl-icon-btn{width:27px;height:27px;border-radius:7px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-primary,#16161a);display:inline-flex;align-items:center;justify-content:center;cursor:pointer;padding:0;transition:background-color .12s,border-color .12s;}',
       '.cpa-afl-icon-btn:hover:not(:disabled){background:var(--bg-hover,#e3dfd6);border-color:var(--border-hover,#bdb7aa);}',
       '.cpa-afl-icon-btn:disabled{opacity:.42;cursor:not-allowed;}',
       '.cpa-afl-mini-btn{border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-secondary,#4d4c52);border-radius:6px;padding:2px 7px;font-size:11.5px;font-weight:550;cursor:pointer;white-space:nowrap;}',
       '.cpa-afl-mini-btn:hover:not(:disabled){color:var(--text-primary,#16161a);border-color:var(--border-hover,#bdb7aa);}',
       '.cpa-afl-exp-row td{background:var(--bg-secondary,#efece5);border-bottom:1px solid var(--border-color,#e0dcd2);padding:12px 16px;}',
-      '.cpa-afl-exp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:14px;font-size:12px;}',
-      '.cpa-afl-exp-card{background:var(--bg-primary,#fbfaf6);border:1px solid var(--border-color,#e0dcd2);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:6px;}',
+      '.cpa-afl-exp-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px;font-size:12px;}',
+      '.cpa-afl-exp-card{background:var(--bg-primary,#fbfaf6);border:1px solid var(--border-color,#e0dcd2);border-radius:10px;padding:10px 12px;display:flex;flex-direction:column;gap:7px;}',
       '.cpa-afl-exp-title{font-weight:650;color:var(--text-primary,#16161a);display:flex;align-items:center;justify-content:space-between;gap:8px;}',
-      '.cpa-afl-kv{display:grid;grid-template-columns:76px 1fr;gap:4px 8px;font-size:12px;}',
+      '.cpa-afl-kv{display:grid;grid-template-columns:84px 1fr;gap:4px 8px;font-size:11.5px;}',
       '.cpa-afl-kv-k{color:var(--text-tertiary,#6a6970);}',
       '.cpa-afl-kv-v{color:var(--text-primary,#16161a);word-break:break-all;}',
+      '.cpa-afl-usage-tbl{width:100%;border-collapse:collapse;font-size:11.5px;}',
+      '.cpa-afl-usage-tbl th,.cpa-afl-usage-tbl td{padding:3px 4px;border-bottom:1px solid var(--border-color,#e0dcd2);text-align:right;}',
+      '.cpa-afl-usage-tbl th:first-child,.cpa-afl-usage-tbl td:first-child{text-align:left;color:var(--text-tertiary,#6a6970);}',
       '.cpa-afl-exp-banner{padding:8px 10px;border-radius:8px;border:1px solid var(--failure-badge-border,#c43a2c52);background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:10px;font-size:12px;}',
       '.cpa-afl-foot{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding:10px 14px;border-top:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);border-radius:0 0 14px 14px;font-size:12px;color:var(--text-tertiary,#6a6970);}',
       '.cpa-afl-btn{border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);border-radius:8px;padding:5px 11px;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:5px;}',
@@ -1330,17 +1825,17 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       '.cpa-afl-btn.danger{background:var(--failure-badge-bg,#c43a2c1a);border-color:var(--failure-badge-border,#c43a2c52);color:var(--failure-badge-text,#9e2e22);}',
       '.cpa-afl-btn.ok{background:var(--success-badge-bg,#1b7d521a);border-color:var(--success-badge-border,#1b7d5252);color:var(--success-badge-text,#165f3f);}',
       '.cpa-afl-batch{position:sticky;bottom:10px;z-index:25;margin:10px 12px 12px;padding:9px 14px;border-radius:12px;border:1px solid var(--border-primary,#cdc8bc);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 12px 28px rgba(0,0,0,.18));display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;font-size:12px;}',
-      '.cpa-afl-menu{position:fixed;z-index:1200;min-width:154px;padding:5px;border-radius:11px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 12px 28px rgba(0,0,0,.18));display:flex;flex-direction:column;gap:2px;}',
+      '.cpa-afl-menu{position:fixed;z-index:1200;min-width:170px;padding:5px;border-radius:11px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 12px 28px rgba(0,0,0,.18));display:flex;flex-direction:column;gap:2px;}',
       '.cpa-afl-menu-item{border:0;background:transparent;color:var(--text-primary,#16161a);text-align:left;padding:7px 10px;border-radius:7px;font-size:12px;font-weight:550;cursor:pointer;white-space:nowrap;}',
       '.cpa-afl-menu-item:hover{background:var(--bg-hover,#e3dfd6);}',
       '.cpa-afl-menu-item.danger{color:var(--error-color,#c43a2c);}',
       '.cpa-afl-menu-sep{height:1px;background:var(--border-color,#e0dcd2);margin:3px 4px;}',
       '.cpa-afl-modal-bg{position:fixed;inset:0;z-index:1300;background:rgba(0,0,0,.48);display:flex;align-items:center;justify-content:center;padding:16px;}',
-      '.cpa-afl-modal{width:min(520px,100%);max-height:84vh;display:flex;flex-direction:column;border-radius:14px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 18px 42px rgba(0,0,0,.28));overflow:hidden;}',
+      '.cpa-afl-modal{width:min(560px,100%);max-height:86vh;display:flex;flex-direction:column;border-radius:14px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));box-shadow:var(--floating-shadow,0 18px 42px rgba(0,0,0,.28));overflow:hidden;}',
       '.cpa-afl-modal-head{padding:14px 18px;border-bottom:1px solid var(--border-color,#e0dcd2);display:flex;align-items:center;justify-content:space-between;gap:12px;}',
       '.cpa-afl-modal-body{padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:12px;font-size:12.5px;}',
       '.cpa-afl-modal-foot{padding:12px 18px;border-top:1px solid var(--border-color,#e0dcd2);display:flex;justify-content:flex-end;gap:8px;}',
-      '.cpa-afl-input{width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);font-size:12.5px;outline:none;}',
+      '.cpa-afl-input{width:100%;padding:7px 10px;border-radius:8px;border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);font-size:12.5px;outline:none;box-sizing:border-box;}',
       '.cpa-afl-input:focus{border-color:var(--primary-color,#0e3f66);}',
       '.cpa-afl-toasts{position:fixed;top:16px;right:16px;z-index:1400;display:flex;flex-direction:column;gap:8px;pointer-events:none;}',
       '.cpa-afl-toast{padding:9px 14px;border-radius:10px;border:1px solid var(--border-color,#e0dcd2);background:var(--floating-surface,var(--bg-primary,#fbfaf6));color:var(--text-primary,#16161a);box-shadow:var(--floating-shadow,0 10px 24px rgba(0,0,0,.18));font-size:12.5px;font-weight:550;}',
@@ -1361,6 +1856,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
   var ICON_MODELS = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/></svg>';
   var ICON_EDIT = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
   var ICON_REFRESH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/></svg>';
+  var ICON_PULSE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>';
   var ICON_MORE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/></svg>';
   var ICON_COLS = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>';
 
@@ -1389,7 +1885,6 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     if (!workbench) return;
     var changed = false;
 
-    // 1. Search input
     var searchInput = workbench.querySelector('[class*="AuthFilesToolbar-module__search___"] input');
     if (searchInput && searchInput.value !== state.search) {
       state.search = searchInput.value;
@@ -1397,7 +1892,6 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       changed = true;
     }
 
-    // 2. Status segmented buttons (all, enabled, disabled, problem)
     var segBtns = workbench.querySelectorAll('[class*="AuthFilesToolbar-module__segmented___"] button');
     var statusKeys = ['all', 'enabled', 'disabled', 'problem'];
     for (var i = 0; i < segBtns.length && i < statusKeys.length; i++) {
@@ -1411,7 +1905,6 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       }
     }
 
-    // 3. Provider tabs
     var tabBtns = workbench.querySelectorAll('[class*="ProviderTabs-module__tabs___"] button');
     if (tabBtns.length > 0) {
       var ordered = getOrderedProviderTypes();
@@ -1469,22 +1962,124 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
 
   // ---------- Rendering ----------
 
+  function renderFleetPulse(files) {
+    var counts = { ok: 0, cooldown: 0, resting: 0, relogin: 0, error: 0, disabled: 0 };
+    var bins = [0, 0, 0, 0, 0];
+    var pctList = [];
+    var totalInFlight = 0;
+    var todayReqs = 0;
+    var todayCost = 0;
+    var spend7d = 0;
+    var req7d = 0;
+    var ok7d = 0;
+
+    for (var i = 0; i < files.length; i++) {
+      var f = files[i];
+      var z = getAccountZone(f);
+      if (counts[z] !== undefined) counts[z]++;
+      totalInFlight += Number(f.in_flight || 0);
+      var us = f.usage_summary;
+      if (us && typeof us === 'object') {
+        if (us.today) {
+          todayReqs += Number(us.today.requests || 0);
+          todayCost += Number(us.today.cost_usd || 0);
+        }
+        if (us.window_7d) {
+          spend7d += Number(us.window_7d.cost_usd || 0);
+          req7d += Number(us.window_7d.requests || 0);
+          ok7d += Number(us.window_7d.success || 0);
+        }
+      }
+      var q = extractQuotaSummary(f);
+      var pct = q ? (q.secondaryPct !== null ? q.secondaryPct : q.primaryPct) : null;
+      if (pct !== null && isFinite(pct)) {
+        pctList.push(pct);
+        var bIdx = Math.min(4, Math.max(0, Math.floor(pct / 20)));
+        bins[bIdx]++;
+      }
+    }
+
+    var total = Math.max(1, files.length);
+    var segsHtml = ZONE_META.map(function (zm) {
+      var c = counts[zm.key] || 0;
+      if (c <= 0) return '';
+      var w = (c / total) * 100;
+      return '<div class="cpa-afl-zone-seg" data-afl-zone="' + zm.key + '" style="width:' + w.toFixed(2) + '%;background:' + zm.color + ';" title="' + zm.label + ': ' + c + '"></div>';
+    }).join('');
+
+    var chipsHtml = '<button type="button" class="cpa-afl-zone-chip ' + (state.zoneFilter === 'all' ? 'active' : '') + '" data-afl-zone="all">全部 <span class="cpa-afl-mono">' + files.length + '</span></button>' +
+      ZONE_META.map(function (zm) {
+        var c = counts[zm.key] || 0;
+        if (c <= 0 && state.zoneFilter !== zm.key) return '';
+        return '<button type="button" class="cpa-afl-zone-chip ' + (state.zoneFilter === zm.key ? 'active' : '') + '" data-afl-zone="' + zm.key + '">' +
+          '<span class="cpa-afl-dot" style="background:' + zm.color + ';width:6px;height:6px;"></span>' +
+          zm.label + ' <span class="cpa-afl-mono">' + c + '</span></button>';
+      }).join('');
+
+    var maxBin = Math.max(1, Math.max.apply(null, bins));
+    var medianText = '—';
+    if (pctList.length > 0) {
+      pctList.sort(function (a, b) { return a - b; });
+      var mid = Math.floor(pctList.length / 2);
+      var med = pctList.length % 2 === 1 ? pctList[mid] : Math.round((pctList[mid - 1] + pctList[mid]) / 2);
+      medianText = med + '%';
+    }
+    var binLabels = ['0-20', '20-40', '40-60', '60-80', '80+'];
+    var binColors = ['#c43a2c', '#d97706', '#e0aa14', '#4d9a6a', '#1b7d52'];
+    var histHtml = bins.map(function (c, idx) {
+      var h = c > 0 ? Math.max(18, Math.round((c / maxBin) * 100)) : 8;
+      return '<div class="cpa-afl-hist-col" title="' + binLabels[idx] + '% 剩余：' + c + ' 个账号">' +
+        '<div class="cpa-afl-hist-bar" style="height:' + h + '%;background:' + (c > 0 ? binColors[idx] : 'var(--bg-tertiary,#e9e6de)') + ';"></div>' +
+        '<span class="cpa-afl-hist-lbl cpa-afl-mono">' + binLabels[idx] + '</span></div>';
+    }).join('');
+
+    var srText = req7d > 0 ? ((ok7d / req7d) * 100).toFixed(1) + '%' : '—';
+
+    return '<div class="cpa-afl-pulse">' +
+      '<div class="cpa-afl-pulse-box">' +
+        '<div class="cpa-afl-pulse-title"><span>账号池状态分布（点击筛选）</span><span class="cpa-afl-mono">' + counts.ok + '/' + files.length + ' 可用</span></div>' +
+        '<div class="cpa-afl-zone-bar">' + segsHtml + '</div>' +
+        '<div class="cpa-afl-zone-chips">' + chipsHtml + '</div>' +
+      '</div>' +
+      '<div class="cpa-afl-pulse-box">' +
+        '<div class="cpa-afl-pulse-title"><span>7D 配额余量分布</span><span class="cpa-afl-mono">中位 ' + medianText + ' (' + pctList.length + ')</span></div>' +
+        '<div class="cpa-afl-hist">' + histHtml + '</div>' +
+      '</div>' +
+      '<div class="cpa-afl-pulse-box">' +
+        '<div class="cpa-afl-pulse-title"><span>实时负载与花费</span><span class="cpa-afl-mono">' + (totalInFlight > 0 ? '活跃中' : '空闲') + '</span></div>' +
+        '<div class="cpa-afl-kpis">' +
+          '<div class="cpa-afl-kpi"><span class="cpa-afl-kpi-k">当前并发</span><span class="cpa-afl-kpi-v cpa-afl-mono" style="color:' + (totalInFlight > 0 ? 'var(--primary-color,#0e3f66)' : 'inherit') + ';">' + totalInFlight + '</span><span class="cpa-afl-kpi-sub">in-flight</span></div>' +
+          '<div class="cpa-afl-kpi"><span class="cpa-afl-kpi-k">今日请求 / 花费</span><span class="cpa-afl-kpi-v cpa-afl-mono">' + todayReqs + '</span><span class="cpa-afl-kpi-sub cpa-afl-mono">' + formatUSD(todayCost) + '</span></div>' +
+          '<div class="cpa-afl-kpi"><span class="cpa-afl-kpi-k">7天花费 / 成功率</span><span class="cpa-afl-kpi-v cpa-afl-mono">' + formatUSD(spend7d) + '</span><span class="cpa-afl-kpi-sub cpa-afl-mono">' + srText + ' (' + req7d + ')</span></div>' +
+        '</div>' +
+      '</div>' +
+    '</div>';
+  }
+
   function renderStatusCell(f, compact) {
     var key = fileKey(f);
-    var siwcHtml = '';
+    var extraTags = '';
     if (f.siwc_bound === true || (f.siwc_status && f.siwc_status !== 'off')) {
       var isOk = f.siwc_status === 'valid';
       if (!compact) {
-        siwcHtml = '<div><span class="cpa-afl-siwc-tag ' + (isOk ? 'ok' : 'err') + '">SIWC ' + (isOk ? '有效' : escapeHtml(f.siwc_status || '失效')) + '</span></div>';
+        extraTags += '<span class="cpa-afl-siwc-tag ' + (isOk ? 'ok' : 'err') + '" title="' + (f.use_siwc ? '已开启 SIWC（测活仅走 SIWC）' : 'SIWC 已绑定') + '">' +
+          (f.use_siwc ? 'SIWC·启 ' : 'SIWC ') + (isOk ? '有效' : escapeHtml(f.siwc_status || '失效')) + '</span>';
       }
     }
+    var vr = state.verifyResults[key];
+    if (vr && !compact) {
+      extraTags += vr.ok
+        ? '<span class="cpa-afl-chip ok cpa-afl-mono" style="margin-top:3px;" title="本次测活通道: ' + escapeHtml(vr.channel) + '">✓ ' + escapeHtml(String(vr.channel || '').toUpperCase()) + (vr.latencyMs ? ' ' + vr.latencyMs + 'ms' : '') + '</span>'
+        : '<span class="cpa-afl-chip err" style="margin-top:3px;" title="' + escapeHtml(vr.error) + '">✗ 测活失败</span>';
+    }
+    var extraWrap = extraTags ? '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">' + extraTags + '</div>' : '';
 
     if (needsSignIn(f)) {
       var tip = f.status_message || f.recovery_hint || '需要重新登录恢复';
       return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
         '<span class="cpa-afl-status-pill err" title="' + escapeHtml(tip) + '"><span class="cpa-afl-dot" style="background:var(--error-color,#c43a2c);"></span>需重登</span>' +
         '<button type="button" class="cpa-afl-link-btn" data-afl-act="relogin" data-key="' + escapeHtml(key) + '">重登</button>' +
-        '</div>' + siwcHtml;
+        '</div>' + extraWrap;
     }
 
     var cds = getActiveCooldowns(f);
@@ -1497,7 +2092,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">' +
         '<span class="cpa-afl-status-pill warn cpa-afl-mono" title="' + cds.length + ' 项冷却中">冷却 ' + formatDurationShort(minSec) + '</span>' +
         (f.auth_index ? '<button type="button" class="cpa-afl-link-btn" ' + (cdBusy ? 'disabled' : '') + ' data-afl-act="reset-cd" data-key="' + escapeHtml(key) + '">' + (cdBusy ? '重置中...' : '重置') + '</button>' : '') +
-        '</div>' + siwcHtml;
+        '</div>' + extraWrap;
     }
 
     if (f.disabled === true) {
@@ -1506,19 +2101,26 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
 
     if (f.unavailable === true || String(f.status || '').toLowerCase() === 'error' || f.quota_blocked === true) {
       var errTip = f.status_message || '凭据当前异常不可用';
-      return '<span class="cpa-afl-status-pill warn" title="' + escapeHtml(errTip) + '"><span class="cpa-afl-dot" style="background:var(--warning-color,#b45309);"></span>异常</span>' + siwcHtml;
+      return '<span class="cpa-afl-status-pill warn" title="' + escapeHtml(errTip) + '"><span class="cpa-afl-dot" style="background:var(--warning-color,#b45309);"></span>异常</span>' + extraWrap;
+    }
+
+    if (isRestingFile(f)) {
+      var nextMs = parseTimestampMs(f.active_hours_next_start);
+      var restTip = '当前不在活跃时段' + (nextMs > Date.now() ? (' · 预计 ' + formatDurationShort(Math.round((nextMs - Date.now()) / 1000)) + ' 后恢复') : '');
+      return '<span class="cpa-afl-status-pill rest" title="' + escapeHtml(restTip) + '"><span class="cpa-afl-dot" style="background:#4f46e5;"></span>休息中</span>' + extraWrap;
     }
 
     return '<div style="display:flex;align-items:center;gap:6px;">' +
       '<span class="cpa-afl-status-pill ok"><span class="cpa-afl-dot" style="background:var(--success-color,#1b7d52);"></span>正常</span>' +
-      '</div>' + siwcHtml;
+      '</div>' + extraWrap;
   }
 
   function renderQuotaCell(f, compact) {
     var q = extractQuotaSummary(f);
     var canProbe = supportsLiveQuotaProbe(f);
     var key = fileKey(f);
-    var busy = f.auth_index && state.quotaBusy[String(f.auth_index)];
+    var busyKey = String(f.auth_index || f.name || '');
+    var busy = busyKey && state.quotaBusy[busyKey];
 
     if (!q) {
       if (canProbe) {
@@ -1528,49 +2130,101 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     }
 
     var probeBtn = canProbe
-      ? '<button type="button" class="cpa-afl-exp-btn" style="width:20px;height:20px;" ' + (busy ? 'disabled' : '') + ' data-afl-act="probe-quota" data-key="' + escapeHtml(key) + '" title="刷新实时配额">' +
+      ? '<button type="button" class="cpa-afl-exp-btn" style="width:20px;height:20px;" ' + (busy ? 'disabled' : '') + ' data-afl-act="probe-quota" data-key="' + escapeHtml(key) + '" title="刷新实时配额与积分">' +
         '<span class="' + (busy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + ICON_REFRESH + '</span></button>'
       : '';
 
+    var creditsHtml = formatCreditsBadge(q.credits);
+    var rcHtml = formatResetCreditsBadge(q.resetCredits, key, compact);
+
     if (q.primaryPct === null && q.secondaryPct === null) {
-      return '<div style="display:flex;align-items:center;gap:6px;">' +
+      return '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' +
         (q.plan ? '<span class="cpa-afl-plan-chip">' + escapeHtml(q.plan) + '</span>' : '') +
+        creditsHtml + rcHtml +
         (canProbe ? '<button type="button" class="cpa-afl-mini-btn" ' + (busy ? 'disabled' : '') + ' data-afl-act="probe-quota" data-key="' + escapeHtml(key) + '">' + (busy ? '查询中...' : '查配额') + '</button>' : '') +
         '</div>';
     }
 
     if (compact) {
       var pct = q.primaryPct !== null ? q.primaryPct : q.secondaryPct;
-      return '<div style="display:flex;align-items:center;gap:6px;min-width:136px;">' +
+      return '<div style="display:flex;align-items:center;gap:5px;min-width:152px;">' +
         (q.plan ? '<span class="cpa-afl-plan-chip">' + escapeHtml(q.plan) + '</span>' : '') +
-        '<div class="cpa-afl-quota-track" style="flex:1;min-width:48px;"><div class="cpa-afl-quota-fill" style="width:' + pct + '%;background:' + quotaBarColor(pct) + ';"></div></div>' +
-        '<span class="cpa-afl-mono" style="font-size:12px;width:34px;text-align:right;">' + pct + '%</span>' +
+        '<div class="cpa-afl-quota-track" style="flex:1;min-width:44px;"><div class="cpa-afl-quota-fill" style="width:' + pct + '%;background:' + quotaBarColor(pct) + ';"></div></div>' +
+        '<span class="cpa-afl-mono" style="font-size:12px;width:32px;text-align:right;">' + pct + '%</span>' +
+        rcHtml +
         probeBtn +
         '</div>';
     }
 
-    var pctText = [];
-    if (q.primaryPct !== null) pctText.push(escapeHtml(q.primaryLabel) + ' <strong>' + q.primaryPct + '%</strong>');
-    if (q.secondaryPct !== null) pctText.push(escapeHtml(q.secondaryLabel) + ' ' + q.secondaryPct + '%');
+    var pctParts = [];
+    if (q.primary) {
+      var pReset = q.primary.overdue ? ' <span style="color:var(--warning-text,#8a4005);">待刷新</span>' : (q.primary.resetSec > 0 ? ' <span style="opacity:.7;">' + formatDurationShort(q.primary.resetSec) + '</span>' : '');
+      pctParts.push(escapeHtml(q.primary.label) + ' <strong>' + q.primary.remainingPct + '%</strong>' + pReset);
+    }
+    if (q.secondary) {
+      var sReset = q.secondary.overdue ? ' <span style="color:var(--warning-text,#8a4005);">待刷新</span>' : (q.secondary.resetSec > 0 ? ' <span style="opacity:.7;">' + formatDurationShort(q.secondary.resetSec) + '</span>' : '');
+      pctParts.push(escapeHtml(q.secondary.label) + ' ' + q.secondary.remainingPct + '%' + sReset);
+    }
 
     var barsHtml = '';
-    if (q.primaryPct !== null && q.secondaryPct !== null) {
+    if (q.primary && q.secondary) {
       barsHtml = '<div class="cpa-afl-quota-bars">' +
-        '<div class="cpa-afl-quota-track" title="' + escapeHtml(q.primaryLabel) + ' 剩余 ' + q.primaryPct + '%"><div class="cpa-afl-quota-fill" style="width:' + q.primaryPct + '%;background:' + quotaBarColor(q.primaryPct) + ';"></div></div>' +
-        '<div class="cpa-afl-quota-track" title="' + escapeHtml(q.secondaryLabel) + ' 剩余 ' + q.secondaryPct + '%"><div class="cpa-afl-quota-fill" style="width:' + q.secondaryPct + '%;background:' + quotaBarColor(q.secondaryPct) + ';"></div></div>' +
+        '<div class="cpa-afl-quota-track" title="' + escapeHtml(q.primary.label) + ' 剩余 ' + q.primary.remainingPct + '%"><div class="cpa-afl-quota-fill" style="width:' + q.primary.remainingPct + '%;background:' + quotaBarColor(q.primary.remainingPct) + ';"></div></div>' +
+        '<div class="cpa-afl-quota-track" title="' + escapeHtml(q.secondary.label) + ' 剩余 ' + q.secondary.remainingPct + '%"><div class="cpa-afl-quota-fill" style="width:' + q.secondary.remainingPct + '%;background:' + quotaBarColor(q.secondary.remainingPct) + ';"></div></div>' +
         '</div>';
     } else {
-      var onlyPct = q.primaryPct !== null ? q.primaryPct : q.secondaryPct;
-      barsHtml = '<div class="cpa-afl-quota-track"><div class="cpa-afl-quota-fill" style="width:' + onlyPct + '%;background:' + quotaBarColor(onlyPct) + ';"></div></div>';
+      var onlyWin = q.primary || q.secondary;
+      barsHtml = '<div class="cpa-afl-quota-track"><div class="cpa-afl-quota-fill" style="width:' + onlyWin.remainingPct + '%;background:' + quotaBarColor(onlyWin.remainingPct) + ';"></div></div>';
+    }
+
+    var bottomChips = '';
+    if (creditsHtml || rcHtml) {
+      bottomChips = '<div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:1px;">' + creditsHtml + rcHtml + '</div>';
     }
 
     return '<div class="cpa-afl-quota-box">' +
       '<div class="cpa-afl-quota-head">' +
         (q.plan ? '<span class="cpa-afl-plan-chip">' + escapeHtml(q.plan) + '</span>' : '<span></span>') +
-        '<span class="cpa-afl-mono" style="color:var(--text-secondary,#4d4c52);font-size:11.5px;display:inline-flex;align-items:center;gap:3px;">' + pctText.join(' · ') + probeBtn + '</span>' +
+        '<span class="cpa-afl-mono" style="color:var(--text-secondary,#4d4c52);font-size:11px;display:inline-flex;align-items:center;gap:3px;">' + pctParts.join(' · ') + probeBtn + '</span>' +
       '</div>' +
       barsHtml +
+      bottomChips +
       '</div>';
+  }
+
+  function renderLoadSpendCell(f, compact) {
+    var inf = Number(f.in_flight || 0);
+    var rpm = Number(f.rpm || 0);
+    var maxConc = Number(f.max_concurrency || 0);
+    var maxRpm = Number(f.max_rpm || 0);
+    var us = f.usage_summary && typeof f.usage_summary === 'object' ? f.usage_summary : null;
+    var todayReqs = us && us.today ? Number(us.today.requests || 0) : 0;
+    var cost7d = us && us.window_7d ? Number(us.window_7d.cost_usd || 0) : 0;
+    var costLife = us && us.lifetime ? Number(us.lifetime.cost_usd || 0) : 0;
+    var tok7d = us && us.window_7d ? Number(us.window_7d.total_tokens || 0) : 0;
+
+    var infLabel = maxConc > 0 ? (inf + '/' + maxConc) : String(inf);
+    var infTone = inf > 0 ? (maxConc > 0 && inf >= maxConc ? 'warn' : 'ok') : 'muted';
+
+    if (compact) {
+      return '<div class="cpa-afl-mono" style="display:flex;align-items:center;gap:6px;font-size:11.5px;white-space:nowrap;">' +
+        '<span class="cpa-afl-chip ' + infTone + '" title="实时并发 / RPM: ' + rpm + '">并发 ' + infLabel + '</span>' +
+        '<span title="今日请求 ' + todayReqs + ' · 7D Tokens ' + formatTokensShort(tok7d) + '">7d <strong>' + formatUSD(cost7d) + '</strong></span>' +
+        '</div>';
+    }
+
+    return '<div class="cpa-afl-load-cell cpa-afl-mono">' +
+      '<div style="display:flex;align-items:center;gap:4px;font-size:11px;">' +
+        '<span class="cpa-afl-chip ' + infTone + '" title="实时进行中请求数">并发 ' + infLabel + '</span>' +
+        (rpm > 0 || maxRpm > 0 ? '<span class="cpa-afl-chip" title="近 1 分钟请求数">' + rpm + (maxRpm > 0 ? '/' + maxRpm : '') + ' rpm</span>' : '') +
+      '</div>' +
+      '<div style="font-size:11.5px;color:var(--text-secondary,#4d4c52);display:flex;align-items:center;gap:5px;white-space:nowrap;" title="7天 Tokens: ' + formatTokensShort(tok7d) + ' · 累计花费: ' + formatUSD(costLife) + '">' +
+        '<span>今 ' + todayReqs + '次</span>' +
+        '<span style="opacity:.45;">·</span>' +
+        '<span>7d <strong style="color:var(--text-primary,#16161a);">' + formatUSD(cost7d) + '</strong></span>' +
+        (costLife > cost7d ? '<span style="opacity:.7;">/ ' + formatUSD(costLife) + '</span>' : '') +
+      '</div>' +
+    '</div>';
   }
 
   function renderHealthCell(f) {
@@ -1597,31 +2251,136 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         bars += '<span class="cpa-afl-bar" style="height:' + h + 'px;background:' + col + ';" title="' + escapeHtml(b.time || '') + ' 成功 ' + bs + ' / 失败 ' + bf + ' (' + rate + '%)"></span>';
       }
     }
-    return '<div class="cpa-afl-health">' +
+
+    var ec = (f.error_counts && typeof f.error_counts === 'object') ? f.error_counts : (f.usage_summary && f.usage_summary.error_counts ? f.usage_summary.error_counts : null);
+    var errPills = '';
+    if (ec) {
+      var parts = [];
+      if (ec.status_429 > 0) parts.push('<span class="cpa-afl-chip warn cpa-afl-mono">429:' + ec.status_429 + '</span>');
+      if (ec.status_401 > 0) parts.push('<span class="cpa-afl-chip err cpa-afl-mono">401:' + ec.status_401 + '</span>');
+      if (ec.status_403 > 0) parts.push('<span class="cpa-afl-chip err cpa-afl-mono">403:' + ec.status_403 + '</span>');
+      if (ec.status_5xx > 0) parts.push('<span class="cpa-afl-chip err cpa-afl-mono">5xx:' + ec.status_5xx + '</span>');
+      if (parts.length > 0) errPills = '<div style="display:flex;gap:3px;margin-top:3px;flex-wrap:wrap;">' + parts.join('') + '</div>';
+    }
+
+    return '<div><div class="cpa-afl-health">' +
       '<div class="cpa-afl-bars">' + bars + '</div>' +
       '<span class="cpa-afl-mono" style="font-size:12px;white-space:nowrap;">' +
         '<span style="color:' + (ok > 0 ? 'var(--success-color,#1b7d52)' : 'var(--text-tertiary,#6a6970)') + ';">' + ok + '</span>' +
         '<span style="color:var(--text-tertiary,#6a6970);"> / </span>' +
         '<span style="color:' + (fail > 0 ? 'var(--error-color,#c43a2c)' : 'var(--text-tertiary,#6a6970)') + ';">' + fail + '</span>' +
-      '</span></div>';
+      '</span></div>' + errPills + '</div>';
+  }
+
+  function renderExpandedWindowBar(win) {
+    if (!win) return '';
+    var resetStr = win.overdue
+      ? '<span class="cpa-afl-chip warn">已过重置 · 待刷新</span>'
+      : (win.resetSec > 0 ? ('重置 ' + formatDurationShort(win.resetSec)) : '');
+    var paceStr = '';
+    if (win.pace !== null && isFinite(win.pace)) {
+      var paceTone = win.pace > 1.3 ? 'err' : (win.pace > 0.9 ? 'warn' : 'ok');
+      paceStr = '<span class="cpa-afl-chip ' + paceTone + ' cpa-afl-mono" title="消耗速率 = 已用% ÷ 时间进度%">速率 ' + win.pace.toFixed(2) + '×</span>';
+    }
+    var tickHtml = (win.timePct !== null && win.timePct >= 0 && win.timePct <= 100)
+      ? '<div class="cpa-afl-time-tick" style="left:' + (100 - win.timePct) + '%;" title="时间剩余刻度 (' + (100 - win.timePct) + '%)"></div>'
+      : '';
+    return '<div>' +
+      '<div style="display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px;font-size:11.5px;">' +
+        '<span><strong>' + escapeHtml(win.label) + ' 窗口</strong> ' + (resetStr ? '<span style="color:var(--text-tertiary,#6a6970);">' + resetStr + '</span>' : '') + '</span>' +
+        '<span style="display:inline-flex;align-items:center;gap:5px;">' + paceStr + '<strong class="cpa-afl-mono">' + win.remainingPct + '%</strong></span>' +
+      '</div>' +
+      '<div class="cpa-afl-quota-track" style="height:6px;">' +
+        '<div class="cpa-afl-quota-fill" style="width:' + win.remainingPct + '%;background:' + quotaBarColor(win.remainingPct) + ';"></div>' +
+        tickHtml +
+      '</div></div>';
   }
 
   function renderExpandedDetail(f, colSpan) {
     var key = fileKey(f);
     var det = state.detailCache[f.name];
-    var proxyVal = det && det.data && det.data.proxy_url ? det.data.proxy_url : (det && det.loading ? '读取中...' : '继承全局代理');
-    var prefixVal = det && det.data && det.data.prefix ? det.data.prefix : (det && det.loading ? '读取中...' : '—');
+    var proxyVal = f.proxy_label || (det && det.data && det.data.proxy_url ? det.data.proxy_url : (det && det.loading ? '读取中...' : '继承全局代理'));
+    var prefixVal = f.prefix || (det && det.data && det.data.prefix ? det.data.prefix : (det && det.loading ? '读取中...' : '—'));
     var cds = getActiveCooldowns(f);
     var q = extractQuotaSummary(f);
+    var subExp = getSubscriptionExpiryInfo(f);
+    var prov = normalizeProvider(f.type || f.provider);
 
     var bannerHtml = '';
-    if (f.status_message || needsSignIn(f)) {
+    if (f.status_message || needsSignIn(f) || (f.refresh_error && f.refresh_error.message)) {
+      var msg = f.status_message || (f.refresh_error && f.refresh_error.message) || f.recovery_hint || '凭据需要重新登录';
       bannerHtml = '<div class="cpa-afl-exp-banner">' +
-        '<span class="cpa-afl-mono" style="word-break:break-all;">' + escapeHtml(f.status_message || f.recovery_hint || '凭据需要重新登录') + '</span>' +
+        '<span class="cpa-afl-mono" style="word-break:break-all;">' + escapeHtml(msg) + '</span>' +
         '<div style="display:flex;gap:6px;">' +
           (f.tos_appeal_url ? '<a href="' + escapeHtml(f.tos_appeal_url) + '" target="_blank" rel="noopener" class="cpa-afl-btn">' + escapeHtml(f.tos_appeal_url_text || '申诉链接') + '</a>' : '') +
           (needsSignIn(f) ? '<button type="button" class="cpa-afl-btn primary" data-afl-act="relogin" data-key="' + escapeHtml(key) + '">重新登录恢复</button>' : '') +
         '</div></div>';
+    }
+
+    // Card 1: Routing, Scheduling & Auth metadata
+    var orgStr = '—';
+    if (f.id_token && (f.id_token.organization_title || f.id_token.workspace_kind)) {
+      orgStr = (f.id_token.organization_title || f.id_token.workspace_kind) + (f.id_token.organization_role ? ' (' + f.id_token.organization_role + ')' : '');
+    }
+    var ahStr = '全天候';
+    if (f.active_hours && f.active_hours.start && f.active_hours.end) {
+      ahStr = f.active_hours.start + '–' + f.active_hours.end + ' ' + (f.active_hours.timezone || 'UTC') + (f.active_hours_active === false ? ' · 休息中' : ' · 活跃');
+    }
+    var limitsStr = (f.max_concurrency ? ('并发≤' + f.max_concurrency) : '并发不限') + ' / ' + (f.max_rpm ? ('RPM≤' + f.max_rpm) : 'RPM不限');
+    var verifyStr = (f.inference_verified ? '推理已验' : '未验活') + (f.renewal_verified ? ' · 续期已验' : '') + (f.renewal_state ? ' (' + f.renewal_state + ')' : '');
+
+    // Card 2: Quota, Credits & Reset Vouchers
+    var quotaDetailHtml = '';
+    if (q && (q.primary || q.secondary)) {
+      quotaDetailHtml = '<div style="display:flex;flex-direction:column;gap:8px;">' +
+        renderExpandedWindowBar(q.primary) +
+        renderExpandedWindowBar(q.secondary) +
+        '</div>';
+    } else {
+      quotaDetailHtml = '<div style="color:var(--text-tertiary,#6a6970);">暂无已观测配额数据。</div>';
+    }
+    var creditsBlock = '';
+    if (q && (q.credits || q.resetCredits)) {
+      var rc = q.resetCredits;
+      var rcCount = rc ? Number(rc.available_count || 0) : 0;
+      var rcList = '';
+      if (rc && Array.isArray(rc.credits) && rc.credits.length > 0) {
+        rcList = '<div style="display:flex;flex-wrap:wrap;gap:4px;margin-top:4px;">' +
+          rc.credits.map(function (item, i) {
+            var ms = parseTimestampMs(item && item.expires_at);
+            var rem = ms > Date.now() ? formatDurationShort(Math.round((ms - Date.now()) / 1000)) : '已过期';
+            return '<span class="cpa-afl-chip warn cpa-afl-mono">券#' + (i + 1) + ' 剩 ' + rem + '</span>';
+          }).join('') + '</div>';
+      }
+      var rcBusy = state.resetCreditBusy[key] === true;
+      creditsBlock = '<div style="border-top:1px solid var(--border-color,#e0dcd2);padding-top:6px;display:flex;flex-direction:column;gap:5px;">' +
+        '<div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;">' +
+          '<div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap;">' + formatCreditsBadge(q.credits) + formatResetCreditsBadge(rc, key, false) + '</div>' +
+          (prov === 'codex' && rcCount > 0 ? '<button type="button" class="cpa-afl-mini-btn" ' + (rcBusy ? 'disabled' : '') + ' data-afl-act="consume-reset" data-key="' + escapeHtml(key) + '">' + (rcBusy ? '使用中...' : '使用重置券') + '</button>' : '') +
+        '</div>' + rcList +
+      '</div>';
+    }
+
+    // Card 3: Cost Ledger, Cache Hit, Error Counts & Cooldowns
+    var us = f.usage_summary && typeof f.usage_summary === 'object' ? f.usage_summary : null;
+    var usageTableHtml = '<div style="color:var(--text-tertiary,#6a6970);">暂无用量台账记录。</div>';
+    if (us) {
+      var rows = [
+        ['今日', us.today],
+        ['近 5H', us.window_5h],
+        ['近 7D', us.window_7d],
+        ['累计', us.lifetime]
+      ];
+      usageTableHtml = '<table class="cpa-afl-usage-tbl cpa-afl-mono">' +
+        '<thead><tr><th>窗口</th><th>请求</th><th>Tokens</th><th>花费</th></tr></thead><tbody>' +
+        rows.map(function (r) {
+          var w = r[1] || {};
+          return '<tr><td>' + r[0] + '</td><td>' + Number(w.requests || 0) + '</td><td>' + formatTokensShort(w.total_tokens || 0) + '</td><td><strong>' + formatUSD(w.cost_usd || 0) + '</strong></td></tr>';
+        }).join('') +
+        '</tbody></table>';
+      if (typeof us.cache_hit_rate === 'number') {
+        usageTableHtml += '<div style="font-size:11.5px;color:var(--text-secondary,#4d4c52);">今日缓存命中率：<strong class="cpa-afl-mono">' + us.cache_hit_rate.toFixed(1) + '%</strong></div>';
+      }
     }
 
     var cooldownListHtml = cds.length > 0
@@ -1634,47 +2393,176 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         }).join('')
       : '<div style="color:var(--text-tertiary,#6a6970);">当前无冷却记录。</div>';
 
-    var quotaDetailHtml = '';
-    if (q && (q.primaryPct !== null || q.secondaryPct !== null)) {
-      quotaDetailHtml = '<div style="display:flex;flex-direction:column;gap:8px;">' +
-        (q.primaryPct !== null ? '<div><div style="display:flex;justify-content:space-between;margin-bottom:3px;"><span>' + escapeHtml(q.primaryLabel) + ' 窗口</span><strong class="cpa-afl-mono">' + q.primaryPct + '%</strong></div><div class="cpa-afl-quota-track"><div class="cpa-afl-quota-fill" style="width:' + q.primaryPct + '%;background:' + quotaBarColor(q.primaryPct) + ';"></div></div></div>' : '') +
-        (q.secondaryPct !== null ? '<div><div style="display:flex;justify-content:space-between;margin-bottom:3px;"><span>' + escapeHtml(q.secondaryLabel) + ' 窗口</span><strong class="cpa-afl-mono">' + q.secondaryPct + '%</strong></div><div class="cpa-afl-quota-track"><div class="cpa-afl-quota-fill" style="width:' + q.secondaryPct + '%;background:' + quotaBarColor(q.secondaryPct) + ';"></div></div></div>' : '') +
-        '</div>';
-    } else {
-      quotaDetailHtml = '<div style="color:var(--text-tertiary,#6a6970);">暂无已观测配额数据。</div>';
-    }
-
     return '<tr class="cpa-afl-exp-row"><td colspan="' + colSpan + '">' +
       bannerHtml +
       '<div class="cpa-afl-exp-grid">' +
         '<div class="cpa-afl-exp-card">' +
-          '<div class="cpa-afl-exp-title"><span>文件与路由配置</span>' +
+          '<div class="cpa-afl-exp-title"><span>文件、路由与调度</span>' +
             (!isRuntimeOnly(f) ? '<button type="button" class="cpa-afl-mini-btn" data-afl-act="edit" data-key="' + escapeHtml(key) + '">编辑属性</button>' : '') +
           '</div>' +
           '<div class="cpa-afl-kv">' +
             '<span class="cpa-afl-kv-k">文件名</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(f.name || '—') + ' (' + formatSize(f.size) + ')</span>' +
-            '<span class="cpa-afl-kv-k">代理地址</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(proxyVal) + '</span>' +
+            '<span class="cpa-afl-kv-k">工作区/组织</span><span class="cpa-afl-kv-v">' + escapeHtml(orgStr) + '</span>' +
+            '<span class="cpa-afl-kv-k">代理配置</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(proxyVal) + '</span>' +
             '<span class="cpa-afl-kv-k">模型前缀</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(prefixVal) + '</span>' +
+            '<span class="cpa-afl-kv-k">限流阈值</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(limitsStr) + '</span>' +
+            '<span class="cpa-afl-kv-k">活跃时段</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(ahStr) + '</span>' +
+            '<span class="cpa-afl-kv-k">订阅到期</span><span class="cpa-afl-kv-v cpa-afl-mono">' + (subExp ? (escapeHtml(subExp.dateStr) + ' (' + escapeHtml(subExp.label) + ', ' + escapeHtml(subExp.source) + ')') : '—') + '</span>' +
+            '<span class="cpa-afl-kv-k">验活与续期</span><span class="cpa-afl-kv-v">' + escapeHtml(verifyStr) + '</span>' +
+            (f.access_token_expires_at ? '<span class="cpa-afl-kv-k">Token 到期</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(formatFullTime(f.access_token_expires_at)) + '</span>' : '') +
+            (f.next_refresh_after ? '<span class="cpa-afl-kv-k">下次刷新</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(formatFullTime(f.next_refresh_after)) + '</span>' : '') +
+            (f.websockets !== undefined ? '<span class="cpa-afl-kv-k">WebSockets</span><span class="cpa-afl-kv-v">' + (f.websockets ? '开启' : '关闭') + (typeof f.request_retry === 'number' ? ' · 重试 ' + f.request_retry : '') + '</span>' : '') +
+            (f.siwc_status && f.siwc_status !== 'off' ? '<span class="cpa-afl-kv-k">SIWC</span><span class="cpa-afl-kv-v">' + escapeHtml(f.siwc_status) + (f.use_siwc ? ' (已启用 · 测活仅走 SIWC)' : '') + (f.siwc_expires_at ? ' · 到期 ' + escapeHtml(formatFullTime(f.siwc_expires_at)) : '') + '</span>' : '') +
             '<span class="cpa-afl-kv-k">完整备注</span><span class="cpa-afl-kv-v">' + escapeHtml(f.note || '—') + '</span>' +
-            (f.project_id ? '<span class="cpa-afl-kv-k">Project ID</span><span class="cpa-afl-kv-v cpa-afl-mono">' + escapeHtml(f.project_id) + '</span>' : '') +
-            (f.siwc_status && f.siwc_status !== 'off' ? '<span class="cpa-afl-kv-k">SIWC</span><span class="cpa-afl-kv-v">' + escapeHtml(f.siwc_status) + (f.siwc_expires_at ? ' · 到期 ' + escapeHtml(formatFullTime(f.siwc_expires_at)) : '') + '</span>' : '') +
-            (f.last_refresh ? '<span class="cpa-afl-kv-k">上次刷新</span><span class="cpa-afl-kv-v">' + escapeHtml(formatFullTime(f.last_refresh)) + '</span>' : '') +
           '</div>' +
         '</div>' +
         '<div class="cpa-afl-exp-card">' +
-          '<div class="cpa-afl-exp-title"><span>配额概览' + (q && q.plan ? ' (' + escapeHtml(q.plan) + ')' : '') + '</span>' +
-            (supportsLiveQuotaProbe(f) ? '<button type="button" class="cpa-afl-mini-btn" data-afl-act="probe-quota" data-key="' + escapeHtml(key) + '">查询实时配额</button>' : '') +
+          '<div class="cpa-afl-exp-title"><span>配额、积分与重置券' + (q && q.plan ? ' (' + escapeHtml(q.plan) + ')' : '') + '</span>' +
+            '<div style="display:flex;gap:4px;">' +
+              (!isRuntimeOnly(f) && !f.disabled ? '<button type="button" class="cpa-afl-mini-btn" data-afl-act="verify" data-key="' + escapeHtml(key) + '">' + (prov === 'codex' && f.use_siwc ? '测活(SIWC)' : '测活') + '</button>' : '') +
+              (supportsLiveQuotaProbe(f) ? '<button type="button" class="cpa-afl-mini-btn" data-afl-act="probe-quota" data-key="' + escapeHtml(key) + '">刷新配额</button>' : '') +
+            '</div>' +
           '</div>' +
           quotaDetailHtml +
+          creditsBlock +
+          (q && q.fetchedAt ? '<div style="font-size:11px;color:var(--text-tertiary,#6a6970);">观测时间：' + escapeHtml(formatFullTime(q.fetchedAt)) + '</div>' : '') +
         '</div>' +
         '<div class="cpa-afl-exp-card">' +
-          '<div class="cpa-afl-exp-title"><span>冷却明细 (' + cds.length + ')</span>' +
-            (cds.length > 0 && f.auth_index ? '<button type="button" class="cpa-afl-mini-btn" data-afl-act="reset-cd" data-key="' + escapeHtml(key) + '">一键重置</button>' : '') +
+          '<div class="cpa-afl-exp-title"><span>花费台账与冷却 (' + cds.length + ')</span>' +
+            (cds.length > 0 && f.auth_index ? '<button type="button" class="cpa-afl-mini-btn" data-afl-act="reset-cd" data-key="' + escapeHtml(key) + '">重置冷却</button>' : '') +
           '</div>' +
-          cooldownListHtml +
+          usageTableHtml +
+          '<div style="border-top:1px solid var(--border-color,#e0dcd2);padding-top:6px;display:flex;flex-direction:column;gap:4px;">' +
+            cooldownListHtml +
+          '</div>' +
         '</div>' +
       '</div>' +
       '</td></tr>';
+  }
+
+  function renderDataRow(f, cols, compact, colSpan) {
+    var key = fileKey(f);
+    var virtual = isRuntimeOnly(f);
+    var isSel = !virtual && state.selected[f.name] === true;
+    var isExp = state.expanded[key] === true;
+    var id = getPrimaryIdentity(f);
+    var prov = normalizeProvider(f.type || f.provider);
+    var note = typeof f.note === 'string' ? f.note.trim() : '';
+    var cds = getActiveCooldowns(f);
+    var subExp = getSubscriptionExpiryInfo(f);
+    var orgTitle = f.id_token && f.id_token.organization_title && String(f.id_token.organization_title).toLowerCase() !== 'personal' ? String(f.id_token.organization_title) : '';
+    var accent = isSel
+      ? 'cpa-afl-accent-sel'
+      : (needsSignIn(f) ? 'cpa-afl-accent-err' : ((cds.length > 0 || (f.unavailable && !f.disabled)) ? 'cpa-afl-accent-warn' : ''));
+
+    var rowCls = 'cpa-afl-row' + (isSel ? ' is-selected' : '') + (f.disabled ? ' is-disabled' : '') + (accent ? ' ' + accent : '');
+    var hasSched = (typeof f.priority === 'number' && f.priority !== 0) || (typeof f.weight === 'number' && f.weight !== 1);
+    var pVal = typeof f.priority === 'number' ? f.priority : 0;
+    var wVal = typeof f.weight === 'number' ? f.weight : 1;
+    var tsRaw = f.modtime || f.updated_at || '';
+
+    var html = '<tr class="' + rowCls + '" data-row-key="' + escapeHtml(key) + '">';
+
+    // 1. Select + Expand
+    html += '<td class="no-dim" style="white-space:nowrap;width:58px;">' +
+      '<div class="cpa-afl-sel-cell">' +
+        (virtual
+          ? '<span style="width:15px;text-align:center;color:var(--text-tertiary,#6a6970);" title="虚拟凭据不可勾选">—</span>'
+          : '<input type="checkbox" class="cpa-afl-chk" data-afl-sel="' + escapeHtml(f.name) + '" ' + (isSel ? 'checked' : '') + ' aria-label="选择 ' + escapeHtml(f.name) + '">') +
+        '<button type="button" class="cpa-afl-exp-btn" data-afl-exp="' + escapeHtml(key) + '" title="' + (isExp ? '收起详情' : '展开详情') + '">' +
+          '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="transform:rotate(' + (isExp ? 90 : 0) + 'deg);transition:transform .14s ease;"><polyline points="9 18 15 12 9 6"/></svg>' +
+        '</button>' +
+      '</div></td>';
+
+    // 2. Account / File + subscription expiry + org/proxy/prefix/note
+    var subExpBadge = subExp
+      ? '<span class="cpa-afl-chip ' + subExp.tone + ' clickable cpa-afl-mono" data-afl-act="edit" data-key="' + escapeHtml(key) + '" title="订阅到期: ' + escapeHtml(subExp.dateStr) + ' (' + escapeHtml(subExp.source) + ') · 点击修改">' + escapeHtml(subExp.label) + '</span>'
+      : '';
+
+    var sublineParts = [];
+    if (id.secondary) sublineParts.push('<span class="cpa-afl-filename cpa-afl-mono" title="' + escapeHtml(f.name) + '">' + escapeHtml(id.secondary) + '</span>');
+    if (orgTitle) sublineParts.push('<span class="cpa-afl-chip info" title="工作区/组织">' + escapeHtml(orgTitle) + '</span>');
+    if (f.proxy_label) sublineParts.push('<span class="cpa-afl-chip cpa-afl-mono" title="独立代理">' + escapeHtml(f.proxy_label) + '</span>');
+    if (f.prefix) sublineParts.push('<span class="cpa-afl-chip cpa-afl-mono" title="模型前缀">' + escapeHtml(f.prefix) + '</span>');
+    if (f.inference_verified) sublineParts.push('<span class="cpa-afl-chip ok" title="已完成推理验活">已验活</span>');
+    if (note) sublineParts.push('<span class="cpa-afl-note-inline" title="' + escapeHtml(note) + '">' + escapeHtml(note) + '</span>');
+
+    html += '<td class="cpa-afl-id-cell">' +
+      '<div class="cpa-afl-id-top">' +
+        '<span class="cpa-afl-badge" style="' + providerStyle(prov) + '">' + escapeHtml(providerDisplay(prov)) + '</span>' +
+        '<span class="cpa-afl-account' + (id.mono ? ' cpa-afl-mono' : '') + '" title="' + escapeHtml(id.primary) + '">' + escapeHtml(id.primary) + '</span>' +
+        subExpBadge +
+        (virtual ? '<span class="cpa-afl-plan-chip">虚拟</span>' : '') +
+        (compact && note ? '<span class="cpa-afl-note-inline" style="max-width:110px;" title="' + escapeHtml(note) + '">· ' + escapeHtml(note) + '</span>' : '') +
+      '</div>' +
+      (!compact && sublineParts.length > 0 ? '<div class="cpa-afl-subline">' + sublineParts.join('') + '</div>' : '') +
+      '</td>';
+
+    // 3. Status
+    html += '<td style="white-space:nowrap;">' + renderStatusCell(f, compact) + '</td>';
+
+    // 4. Quota / Credits / Reset Credits
+    if (cols.quota) {
+      html += '<td style="white-space:nowrap;">' + renderQuotaCell(f, compact) + '</td>';
+    }
+
+    // 5. Load & Spend
+    if (cols.load) {
+      html += '<td style="white-space:nowrap;">' + renderLoadSpendCell(f, compact) + '</td>';
+    }
+
+    // 6. Health
+    if (cols.health) {
+      html += '<td style="white-space:nowrap;">' + renderHealthCell(f) + '</td>';
+    }
+
+    // 7. Schedule
+    if (cols.schedule) {
+      var capTags = [];
+      if (f.max_concurrency > 0) capTags.push('C≤' + f.max_concurrency);
+      if (f.max_rpm > 0) capTags.push('R≤' + f.max_rpm);
+      if (f.active_hours && f.active_hours.start) capTags.push('时段');
+      html += '<td class="right cpa-afl-mono" style="white-space:nowrap;">' +
+        '<div>' + (hasSched
+          ? '<span class="cpa-afl-sched-chip">P' + pVal + ' · W' + wVal + '</span>'
+          : '<span style="color:var(--text-tertiary,#6a6970);">P' + pVal + ' · W' + wVal + '</span>') + '</div>' +
+        (!compact && capTags.length > 0 ? '<div style="margin-top:3px;font-size:10.5px;color:var(--text-tertiary,#6a6970);">' + escapeHtml(capTags.join(' · ')) + '</div>' : '') +
+        '</td>';
+    }
+
+    // 8. Updated
+    if (cols.updated) {
+      html += '<td class="right cpa-afl-mono" style="white-space:nowrap;color:var(--text-tertiary,#6a6970);" title="' + escapeHtml(formatFullTime(tsRaw) + ' · ' + formatSize(f.size)) + '">' +
+        escapeHtml(formatRelativeTime(tsRaw)) + '</td>';
+    }
+
+    // 9. Sticky Actions
+    var stBusy = state.statusBusy[key] === true;
+    var rfBusy = state.refreshBusy[key] === true;
+    var vfBusy = state.verifyBusy[key] === true;
+    var verifyTitle = (prov === 'codex' && f.use_siwc === true) ? '测活（开启 SIWC，仅走 SIWC 通道）' : '测活（推理连通性探测）';
+    html += '<td class="right sticky-right no-dim" style="white-space:nowrap;">' +
+      '<div class="cpa-afl-actions">' +
+        (!virtual
+          ? '<button type="button" role="switch" aria-checked="' + (!f.disabled ? 'true' : 'false') + '" class="cpa-afl-switch" ' + (stBusy ? 'disabled' : '') + ' data-afl-act="toggle" data-key="' + escapeHtml(key) + '" title="' + (f.disabled ? '点击启用' : '点击禁用') + '"><span class="cpa-afl-switch-thumb"></span></button>'
+          : '') +
+        (!virtual
+          ? '<button type="button" class="cpa-afl-icon-btn" ' + (f.disabled || vfBusy ? 'disabled' : '') + ' data-afl-act="verify" data-key="' + escapeHtml(key) + '" title="' + escapeHtml(verifyTitle) + '"><span class="' + (vfBusy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + ICON_PULSE + '</span></button>'
+          : '') +
+        '<button type="button" class="cpa-afl-icon-btn" data-afl-act="models" data-key="' + escapeHtml(key) + '" title="查看支持模型">' + ICON_MODELS + '</button>' +
+        (!virtual
+          ? '<button type="button" class="cpa-afl-icon-btn" data-afl-act="edit" data-key="' + escapeHtml(key) + '" title="编辑前缀 / 代理 / 调度 / 限流 / 订阅到期 / 备注">' + ICON_EDIT + '</button>' +
+            '<button type="button" class="cpa-afl-icon-btn" ' + (f.disabled || rfBusy ? 'disabled' : '') + ' data-afl-act="refresh" data-key="' + escapeHtml(key) + '" title="手动刷新凭据"><span class="' + (rfBusy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + ICON_REFRESH + '</span></button>' +
+            '<button type="button" class="cpa-afl-icon-btn" data-afl-act="more" data-key="' + escapeHtml(key) + '" title="更多操作">' + ICON_MORE + '</button>'
+          : '') +
+      '</div></td>';
+
+    html += '</tr>';
+
+    if (isExp) {
+      html += renderExpandedDetail(f, colSpan);
+    }
+    return html;
   }
 
   function sortIndicator(key) {
@@ -1711,16 +2599,18 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       fetchCredentials(false);
     }
 
+    var baseFiles = getBaseFilteredFiles();
     var filtered = getFilteredAndSorted();
     var totalPages = Math.max(1, Math.ceil(filtered.length / state.pageSize));
     if (state.page > totalPages) state.page = totalPages;
     var start = (state.page - 1) * state.pageSize;
-    var pageItems = filtered.slice(start, start + state.pageSize);
+    var pageItems = state.grouped ? filtered : filtered.slice(start, start + state.pageSize);
     var compact = state.density === 'compact';
     var cols = state.columns;
 
     var colSpan = 4; // select+expand, account, status, actions
     if (cols.quota) colSpan++;
+    if (cols.load) colSpan++;
     if (cols.health) colSpan++;
     if (cols.schedule) colSpan++;
     if (cols.updated) colSpan++;
@@ -1736,13 +2626,35 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var allPageChecked = selectableOnPage.length > 0 && selectedOnPage === selectableOnPage.length;
     var somePageChecked = selectedOnPage > 0 && selectedOnPage < selectableOnPage.length;
 
+    var pulseHtml = renderFleetPulse(baseFiles);
+
+    var sortOptions = [
+      ['default', '默认排序'],
+      ['problem', '按异常优先'],
+      ['quota', '按配额余量'],
+      ['expiry', '按订阅到期'],
+      ['reset', '按重置券数'],
+      ['inflight', '按当前并发'],
+      ['today', '按今日请求'],
+      ['spend', '按 7D 花费'],
+      ['total', '按累计花费'],
+      ['priority', '按优先级/权重'],
+      ['updated', '按更新时间'],
+      ['az', '按名称 A-Z']
+    ];
+
     var subbarHtml = '<div class="cpa-afl-subbar">' +
       '<div class="cpa-afl-subbar-group">' +
         '<span class="cpa-afl-mono">共 <strong>' + filtered.length + '</strong> 个账号' + (filtered.length !== state.files.length ? '（总计 ' + state.files.length + '）' : '') + '</span>' +
-        '<span style="opacity:.5;">·</span>' +
-        '<span>点击 ▸ 展开代理/配额/冷却详情，勾选支持 Shift 连选</span>' +
+        '<button type="button" class="cpa-afl-mini-btn" data-afl-batch="select-problem" title="勾选当前列表中的异常/冷却/需重登账号">选异常/冷却</button>' +
+        '<select class="cpa-afl-select" data-afl-sort-select="1" aria-label="排序方式">' +
+          sortOptions.map(function (o) {
+            return '<option value="' + o[0] + '" ' + (state.sortKey === o[0] ? 'selected' : '') + '>' + o[1] + '</option>';
+          }).join('') +
+        '</select>' +
       '</div>' +
       '<div class="cpa-afl-subbar-group">' +
+        '<button type="button" class="cpa-afl-col-btn" data-afl-group-toggle="1" style="' + (state.grouped ? 'border-color:var(--primary-color,#0e3f66);color:var(--primary-color,#0e3f66);' : '') + '">' + (state.grouped ? '✓ 按状态分组' : '按状态分组') + '</button>' +
         '<div class="cpa-afl-pill-group" role="group" aria-label="行密度">' +
           '<button type="button" class="cpa-afl-pill ' + (state.density === 'standard' ? 'active' : '') + '" data-afl-density="standard">标准行</button>' +
           '<button type="button" class="cpa-afl-pill ' + (state.density === 'compact' ? 'active' : '') + '" data-afl-density="compact">超紧凑</button>' +
@@ -1750,9 +2662,10 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         '<div class="cpa-afl-col-wrap">' +
           '<button type="button" class="cpa-afl-col-btn" data-afl-col-menu="toggle">' + ICON_COLS + '<span>列设置</span></button>' +
           (state.colMenuOpen ? '<div class="cpa-afl-col-pop">' +
-            '<label class="cpa-afl-col-item"><span>配额 / 套餐</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="quota" ' + (cols.quota ? 'checked' : '') + '></label>' +
-            '<label class="cpa-afl-col-item"><span>近期健康度</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="health" ' + (cols.health ? 'checked' : '') + '></label>' +
-            '<label class="cpa-afl-col-item"><span>调度 (优先/权重)</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="schedule" ' + (cols.schedule ? 'checked' : '') + '></label>' +
+            '<label class="cpa-afl-col-item"><span>配额 / 积分 / 重置券</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="quota" ' + (cols.quota ? 'checked' : '') + '></label>' +
+            '<label class="cpa-afl-col-item"><span>实时负载 / 花费</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="load" ' + (cols.load ? 'checked' : '') + '></label>' +
+            '<label class="cpa-afl-col-item"><span>近期健康度 / 错误码</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="health" ' + (cols.health ? 'checked' : '') + '></label>' +
+            '<label class="cpa-afl-col-item"><span>调度 / 限流阈值</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="schedule" ' + (cols.schedule ? 'checked' : '') + '></label>' +
             '<label class="cpa-afl-col-item"><span>更新时间</span><input type="checkbox" class="cpa-afl-chk" data-afl-col="updated" ' + (cols.updated ? 'checked' : '') + '></label>' +
             '</div>' : '') +
         '</div>' +
@@ -1767,104 +2680,42 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       bodyHtml = '<div class="cpa-afl-empty">没有符合当前筛选条件的认证文件</div>';
     } else {
       var rowsHtml = '';
-      for (var r = 0; r < pageItems.length; r++) {
-        var f = pageItems[r];
-        var key = fileKey(f);
-        var virtual = isRuntimeOnly(f);
-        var isSel = !virtual && state.selected[f.name] === true;
-        var isExp = state.expanded[key] === true;
-        var id = getPrimaryIdentity(f);
-        var prov = normalizeProvider(f.type || f.provider);
-        var note = typeof f.note === 'string' ? f.note.trim() : '';
-        var cds = getActiveCooldowns(f);
-        var accent = isSel
-          ? 'cpa-afl-accent-sel'
-          : (needsSignIn(f) ? 'cpa-afl-accent-err' : ((cds.length > 0 || (f.unavailable && !f.disabled)) ? 'cpa-afl-accent-warn' : ''));
-
-        var rowCls = 'cpa-afl-row' + (isSel ? ' is-selected' : '') + (f.disabled ? ' is-disabled' : '') + (accent ? ' ' + accent : '');
-        var hasSched = (typeof f.priority === 'number' && f.priority !== 0) || (typeof f.weight === 'number' && f.weight !== 1);
-        var pVal = typeof f.priority === 'number' ? f.priority : 0;
-        var wVal = typeof f.weight === 'number' ? f.weight : 1;
-        var tsRaw = f.modtime || f.updated_at || '';
-
-        rowsHtml += '<tr class="' + rowCls + '" data-row-key="' + escapeHtml(key) + '">';
-
-        // 1. Select + Expand
-        rowsHtml += '<td class="no-dim" style="white-space:nowrap;width:58px;">' +
-          '<div class="cpa-afl-sel-cell">' +
-            (virtual
-              ? '<span style="width:15px;text-align:center;color:var(--text-tertiary,#6a6970);" title="虚拟凭据不可勾选">—</span>'
-              : '<input type="checkbox" class="cpa-afl-chk" data-afl-sel="' + escapeHtml(f.name) + '" ' + (isSel ? 'checked' : '') + ' aria-label="选择 ' + escapeHtml(f.name) + '">') +
-            '<button type="button" class="cpa-afl-exp-btn" data-afl-exp="' + escapeHtml(key) + '" title="' + (isExp ? '收起详情' : '展开详情') + '">' +
-              '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" style="transform:rotate(' + (isExp ? 90 : 0) + 'deg);transition:transform .14s ease;"><polyline points="9 18 15 12 9 6"/></svg>' +
-            '</button>' +
-          '</div></td>';
-
-        // 2. Account / File (+ inline note on line 2)
-        rowsHtml += '<td class="cpa-afl-id-cell">' +
-          '<div class="cpa-afl-id-top">' +
-            '<span class="cpa-afl-badge" style="' + providerStyle(prov) + '">' + escapeHtml(providerDisplay(prov)) + '</span>' +
-            '<span class="cpa-afl-account' + (id.mono ? ' cpa-afl-mono' : '') + '" title="' + escapeHtml(id.primary) + '">' + escapeHtml(id.primary) + '</span>' +
-            (virtual ? '<span class="cpa-afl-plan-chip">虚拟</span>' : '') +
-            (compact && note ? '<span class="cpa-afl-note-inline" style="max-width:110px;" title="' + escapeHtml(note) + '">· ' + escapeHtml(note) + '</span>' : '') +
-          '</div>' +
-          (!compact && (id.secondary || note)
-            ? '<div class="cpa-afl-subline">' +
-                (id.secondary ? '<span class="cpa-afl-filename cpa-afl-mono" title="' + escapeHtml(f.name) + '">' + escapeHtml(id.secondary) + '</span>' : '') +
-                (id.secondary && note ? '<span style="flex-shrink:0;">·</span>' : '') +
-                (note ? '<span class="cpa-afl-note-inline" title="' + escapeHtml(note) + '">' + escapeHtml(note) + '</span>' : '') +
-              '</div>'
-            : '') +
-          '</td>';
-
-        // 3. Status
-        rowsHtml += '<td style="white-space:nowrap;">' + renderStatusCell(f, compact) + '</td>';
-
-        // 4. Quota
-        if (cols.quota) {
-          rowsHtml += '<td style="white-space:nowrap;">' + renderQuotaCell(f, compact) + '</td>';
+      if (state.grouped) {
+        var buckets = {};
+        ZONE_META.forEach(function (z) { buckets[z.key] = []; });
+        for (var g = 0; g < pageItems.length; g++) {
+          var zKey = getAccountZone(pageItems[g]);
+          if (!buckets[zKey]) buckets[zKey] = [];
+          buckets[zKey].push(pageItems[g]);
         }
-
-        // 5. Health
-        if (cols.health) {
-          rowsHtml += '<td style="white-space:nowrap;">' + renderHealthCell(f) + '</td>';
-        }
-
-        // 6. Schedule
-        if (cols.schedule) {
-          rowsHtml += '<td class="right cpa-afl-mono" style="white-space:nowrap;">' +
-            (hasSched
-              ? '<span class="cpa-afl-sched-chip">P' + pVal + ' · W' + wVal + '</span>'
-              : '<span style="color:var(--text-tertiary,#6a6970);">P' + pVal + ' · W' + wVal + '</span>') +
-            '</td>';
-        }
-
-        // 7. Updated
-        if (cols.updated) {
-          rowsHtml += '<td class="right cpa-afl-mono" style="white-space:nowrap;color:var(--text-tertiary,#6a6970);" title="' + escapeHtml(formatFullTime(tsRaw) + ' · ' + formatSize(f.size)) + '">' +
-            escapeHtml(formatRelativeTime(tsRaw)) + '</td>';
-        }
-
-        // 8. Sticky Actions
-        var stBusy = state.statusBusy[key] === true;
-        var rfBusy = state.refreshBusy[key] === true;
-        rowsHtml += '<td class="right sticky-right no-dim" style="white-space:nowrap;">' +
-          '<div class="cpa-afl-actions">' +
-            (!virtual
-              ? '<button type="button" role="switch" aria-checked="' + (!f.disabled ? 'true' : 'false') + '" class="cpa-afl-switch" ' + (stBusy ? 'disabled' : '') + ' data-afl-act="toggle" data-key="' + escapeHtml(key) + '" title="' + (f.disabled ? '点击启用' : '点击禁用') + '"><span class="cpa-afl-switch-thumb"></span></button>'
-              : '') +
-            '<button type="button" class="cpa-afl-icon-btn" data-afl-act="models" data-key="' + escapeHtml(key) + '" title="查看支持模型">' + ICON_MODELS + '</button>' +
-            (!virtual
-              ? '<button type="button" class="cpa-afl-icon-btn" data-afl-act="edit" data-key="' + escapeHtml(key) + '" title="编辑前缀 / 代理 / 调度 / 备注">' + ICON_EDIT + '</button>' +
-                '<button type="button" class="cpa-afl-icon-btn" ' + (f.disabled || rfBusy ? 'disabled' : '') + ' data-afl-act="refresh" data-key="' + escapeHtml(key) + '" title="手动刷新凭据"><span class="' + (rfBusy ? 'cpa-afl-spin' : '') + '" style="display:inline-flex;">' + ICON_REFRESH + '</span></button>' +
-                '<button type="button" class="cpa-afl-icon-btn" data-afl-act="more" data-key="' + escapeHtml(key) + '" title="更多操作">' + ICON_MORE + '</button>'
-              : '') +
-          '</div></td>';
-
-        rowsHtml += '</tr>';
-
-        if (isExp) {
-          rowsHtml += renderExpandedDetail(f, colSpan);
+        ZONE_META.forEach(function (zm) {
+          var items = buckets[zm.key] || [];
+          if (!items.length) return;
+          var collapsed = state.collapsedGroups[zm.key] === true;
+          var grpSpend = 0;
+          var grpInf = 0;
+          items.forEach(function (it) {
+            grpInf += Number(it.in_flight || 0);
+            if (it.usage_summary && it.usage_summary.window_7d) grpSpend += Number(it.usage_summary.window_7d.cost_usd || 0);
+          });
+          rowsHtml += '<tr class="cpa-afl-grp-row" data-afl-grp="' + zm.key + '"><td colspan="' + colSpan + '">' +
+            '<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">' +
+              '<span style="display:inline-flex;align-items:center;gap:6px;">' +
+                '<span>' + (collapsed ? '▸' : '▾') + '</span>' +
+                '<span class="cpa-afl-dot" style="background:' + zm.color + ';"></span>' +
+                '<span>' + zm.label + ' (' + items.length + ')</span>' +
+              '</span>' +
+              '<span class="cpa-afl-mono" style="font-size:11.5px;color:var(--text-secondary,#4d4c52);">并发 ' + grpInf + ' · 7D ' + formatUSD(grpSpend) + '</span>' +
+            '</div></td></tr>';
+          if (!collapsed) {
+            for (var gi = 0; gi < items.length; gi++) {
+              rowsHtml += renderDataRow(items[gi], cols, compact, colSpan);
+            }
+          }
+        });
+      } else {
+        for (var r = 0; r < pageItems.length; r++) {
+          rowsHtml += renderDataRow(pageItems[r], cols, compact, colSpan);
         }
       }
 
@@ -1873,7 +2724,8 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
           '<th style="width:58px;"><input type="checkbox" class="cpa-afl-chk" data-afl-sel-all="1" ' + (allPageChecked ? 'checked' : '') + ' aria-label="全选本页"></th>' +
           '<th class="sortable" data-afl-sort="az">账号 / 文件' + sortIndicator('az') + '</th>' +
           '<th class="sortable" data-afl-sort="problem">状态' + sortIndicator('problem') + '</th>' +
-          (cols.quota ? '<th class="sortable" data-afl-sort="quota">配额 / 套餐' + sortIndicator('quota') + '</th>' : '') +
+          (cols.quota ? '<th class="sortable" data-afl-sort="quota">配额 / 积分' + sortIndicator('quota') + '</th>' : '') +
+          (cols.load ? '<th class="sortable" data-afl-sort="spend">负载 / 花费' + sortIndicator('spend') + '</th>' : '') +
           (cols.health ? '<th>近期健康度</th>' : '') +
           (cols.schedule ? '<th class="right sortable" data-afl-sort="priority">调度' + sortIndicator('priority') + '</th>' : '') +
           (cols.updated ? '<th class="right sortable" data-afl-sort="updated">更新' + sortIndicator('updated') + '</th>' : '') +
@@ -1883,7 +2735,6 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         '</table></div>';
     }
 
-    // Sticky batch bar inside list root
     var selectedNames = Object.keys(state.selected);
     var batchHtml = '';
     if (selectedNames.length > 0) {
@@ -1902,31 +2753,32 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         '<div class="cpa-afl-subbar-group">' +
           '<button type="button" class="cpa-afl-btn ok" ' + (state.batchBusy ? 'disabled' : '') + ' data-afl-batch="enable">批量启用</button>' +
           '<button type="button" class="cpa-afl-btn" ' + (state.batchBusy ? 'disabled' : '') + ' data-afl-batch="disable">批量禁用</button>' +
+          '<button type="button" class="cpa-afl-btn" ' + (state.batchBusy ? 'disabled' : '') + ' data-afl-batch="reset-cooldown">批量重置冷却</button>' +
+          '<button type="button" class="cpa-afl-btn" ' + (state.batchBusy ? 'disabled' : '') + ' data-afl-batch="probe-quota">批量查配额</button>' +
           '<button type="button" class="cpa-afl-btn" ' + (state.batchBusy ? 'disabled' : '') + ' data-afl-batch="download">批量下载</button>' +
           '<button type="button" class="cpa-afl-btn danger" ' + (state.batchBusy ? 'disabled' : '') + ' data-afl-batch="delete">批量删除</button>' +
         '</div></div>';
     }
 
-    // Pagination footer
-    var fromNum = filtered.length === 0 ? 0 : start + 1;
-    var toNum = start + pageItems.length;
+    var fromNum = filtered.length === 0 ? 0 : (state.grouped ? 1 : start + 1);
+    var toNum = state.grouped ? filtered.length : (start + pageItems.length);
     var pageSizes = [20, 50, 100, 200];
     var footHtml = '<div class="cpa-afl-foot">' +
       '<div class="cpa-afl-subbar-group">' +
         '<span class="cpa-afl-mono">第 ' + fromNum + '–' + toNum + ' 条 / 共 ' + filtered.length + ' 条</span>' +
-        '<div class="cpa-afl-pill-group">' +
+        (!state.grouped ? '<div class="cpa-afl-pill-group">' +
           pageSizes.map(function (sz) {
             return '<button type="button" class="cpa-afl-pill cpa-afl-mono ' + (state.pageSize === sz ? 'active' : '') + '" data-afl-ps="' + sz + '">' + sz + '</button>';
           }).join('') +
-        '</div>' +
+        '</div>' : '<span style="opacity:.75;">分组模式下显示全部匹配项</span>') +
       '</div>' +
-      '<div class="cpa-afl-subbar-group">' +
+      (!state.grouped ? '<div class="cpa-afl-subbar-group">' +
         '<button type="button" class="cpa-afl-btn" ' + (state.page <= 1 ? 'disabled' : '') + ' data-afl-page="' + (state.page - 1) + '">上一页</button>' +
         '<span class="cpa-afl-mono">' + state.page + ' / ' + totalPages + '</span>' +
         '<button type="button" class="cpa-afl-btn" ' + (state.page >= totalPages ? 'disabled' : '') + ' data-afl-page="' + (state.page + 1) + '">下一页</button>' +
-      '</div></div>';
+      '</div>' : '') + '</div>';
 
-    root.innerHTML = subbarHtml + bodyHtml + batchHtml + footHtml;
+    root.innerHTML = pulseHtml + subbarHtml + bodyHtml + batchHtml + footHtml;
 
     var selAllEl = root.querySelector('[data-afl-sel-all="1"]');
     if (selAllEl) selAllEl.indeterminate = somePageChecked;
@@ -1950,11 +2802,17 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       document.body.appendChild(el);
     }
     var cds = getActiveCooldowns(f);
+    var prov = normalizeProvider(f.type || f.provider);
+    var q = extractQuotaSummary(f);
+    var rcCount = q && q.resetCredits ? Number(q.resetCredits.available_count || 0) : 0;
     var key = fileKey(f);
     el.innerHTML =
-      '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="download" data-key="' + escapeHtml(key) + '">下载 JSON</button>' +
+      (!f.disabled ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="verify" data-key="' + escapeHtml(key) + '">' + (prov === 'codex' && f.use_siwc ? '测活（仅 SIWC）' : '测活（推理探测）') + '</button>' : '') +
+      (supportsLiveQuotaProbe(f) ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="probe-quota" data-key="' + escapeHtml(key) + '">刷新配额与积分</button>' : '') +
+      (prov === 'codex' && rcCount > 0 ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="consume-reset" data-key="' + escapeHtml(key) + '">使用重置券 (剩 ' + rcCount + ')</button>' : '') +
       (cds.length > 0 && f.auth_index ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="reset-cd" data-key="' + escapeHtml(key) + '">重置冷却</button>' : '') +
       (needsSignIn(f) ? '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="relogin" data-key="' + escapeHtml(key) + '">重新登录</button>' : '') +
+      '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="download" data-key="' + escapeHtml(key) + '">下载 JSON</button>' +
       '<div class="cpa-afl-menu-sep"></div>' +
       '<button type="button" class="cpa-afl-menu-item danger" data-afl-menu-act="delete" data-key="' + escapeHtml(key) + '">删除认证文件</button>';
 
@@ -2001,7 +2859,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         }).join('');
       }
     } else if (m.type === 'edit') {
-      title = '编辑凭据属性';
+      title = '编辑凭据与调度属性';
       if (m.loading) {
         body = '<div style="color:var(--text-tertiary,#6a6970);">正在读取当前配置...</div>';
       } else {
@@ -2009,7 +2867,15 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
           '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
             '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">优先级 (priority)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="priority" type="number" placeholder="留空清除" value="' + escapeHtml(m.form.priority) + '"></label>' +
             '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">权重 (weight)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="weight" type="number" min="1" placeholder="默认 1" value="' + escapeHtml(m.form.weight) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">最大并发 (max_concurrency)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="max_concurrency" type="number" min="0" placeholder="留空不限" value="' + escapeHtml(m.form.max_concurrency) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">最大 RPM (max_rpm)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="max_rpm" type="number" min="0" placeholder="留空不限" value="' + escapeHtml(m.form.max_rpm) + '"></label>' +
           '</div>' +
+          '<div style="display:grid;grid-template-columns:1fr 1fr 1.2fr;gap:8px;">' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">活跃开始 (HH:MM)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="active_hours_start" type="text" placeholder="如 08:00" value="' + escapeHtml(m.form.active_hours_start) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">活跃结束 (HH:MM)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="active_hours_end" type="text" placeholder="如 23:00" value="' + escapeHtml(m.form.active_hours_end) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">时区 (IANA)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="active_hours_tz" type="text" placeholder="Asia/Shanghai" value="' + escapeHtml(m.form.active_hours_tz) + '"></label>' +
+          '</div>' +
+          '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">订阅到期覆盖 (subscription_expires_at)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="subscription_expires_at" type="text" placeholder="YYYY-MM-DD 或 RFC3339，留空恢复 OAuth 自动识别" value="' + escapeHtml(m.form.subscription_expires_at) + '"></label>' +
           '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">模型前缀 (prefix)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="prefix" type="text" placeholder="例如 codex-vip/" value="' + escapeHtml(m.form.prefix) + '"></label>' +
           '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">独立代理 (proxy_url)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-edit-field="proxy_url" type="text" placeholder="socks5://127.0.0.1:7890" value="' + escapeHtml(m.form.proxy_url) + '"></label>' +
           '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">备注 (note)</span><input class="cpa-afl-input" data-afl-edit-field="note" type="text" placeholder="如：主力生产池 / 美西落地机" value="' + escapeHtml(m.form.note) + '"></label>';
@@ -2024,6 +2890,11 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         m.names.map(escapeHtml).join('<br>') + '</div>';
       foot = '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">取消</button>' +
         '<button type="button" class="cpa-afl-btn danger" data-afl-confirm-del="1">确认删除</button>';
+    } else if (m.type === 'confirm-reset-credit') {
+      title = '确认使用限流重置券';
+      body = '<div>将为账号 <strong>' + escapeHtml(getPrimaryIdentity(m.file).primary) + '</strong> 消耗 <strong>1 张</strong> ChatGPT Rate-Limit Reset Credit，并立即清除其本地冷却状态。确认继续吗？</div>';
+      foot = '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">取消</button>' +
+        '<button type="button" class="cpa-afl-btn primary" data-afl-confirm-reset-credit="1">确认使用</button>';
     } else if (m.type === 'relogin') {
       title = 'OAuth 重新登录恢复';
       if (m.loading) {
@@ -2121,6 +2992,34 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       var target = e.target;
       if (!target || !target.closest) return;
 
+      // Zone filter clicks
+      var zoneEl = target.closest('[data-afl-zone]');
+      if (zoneEl) {
+        var z = zoneEl.getAttribute('data-afl-zone') || 'all';
+        state.zoneFilter = (state.zoneFilter === z && z !== 'all') ? 'all' : z;
+        state.page = 1;
+        renderListRoot();
+        return;
+      }
+
+      // Group toggle
+      if (target.closest('[data-afl-group-toggle="1"]')) {
+        state.grouped = !state.grouped;
+        savePrefs();
+        renderListRoot();
+        return;
+      }
+
+      // Collapse status group section
+      var grpRow = target.closest('[data-afl-grp]');
+      if (grpRow) {
+        var gk = grpRow.getAttribute('data-afl-grp');
+        if (state.collapsedGroups[gk]) delete state.collapsedGroups[gk];
+        else state.collapsedGroups[gk] = true;
+        renderListRoot();
+        return;
+      }
+
       // Density toggle
       var densBtn = target.closest('[data-afl-density]');
       if (densBtn) {
@@ -2193,12 +3092,22 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         var bAct = batchBtn.getAttribute('data-afl-batch');
         var filtered = getFilteredAndSorted();
         var start = (state.page - 1) * state.pageSize;
-        var pageItems = filtered.slice(start, start + state.pageSize);
+        var pageItems = state.grouped ? filtered : filtered.slice(start, start + state.pageSize);
         if (bAct === 'select-page') {
           pageItems.forEach(function (f) { if (!isRuntimeOnly(f)) state.selected[f.name] = true; });
           renderListRoot();
         } else if (bAct === 'select-filtered') {
           filtered.forEach(function (f) { if (!isRuntimeOnly(f)) state.selected[f.name] = true; });
+          renderListRoot();
+        } else if (bAct === 'select-problem') {
+          var cnt = 0;
+          filtered.forEach(function (f) {
+            if (!isRuntimeOnly(f) && isProblemFile(f)) {
+              state.selected[f.name] = true;
+              cnt++;
+            }
+          });
+          if (cnt === 0) addToast('当前列表中无异常或冷却中的账号', 'info');
           renderListRoot();
         } else if (bAct === 'invert-page') {
           pageItems.forEach(function (f) {
@@ -2214,6 +3123,10 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
           batchToggleStatus(Object.keys(state.selected), false);
         } else if (bAct === 'disable') {
           batchToggleStatus(Object.keys(state.selected), true);
+        } else if (bAct === 'reset-cooldown') {
+          batchResetCooldown(Object.keys(state.selected));
+        } else if (bAct === 'probe-quota') {
+          batchProbeQuota(Object.keys(state.selected));
         } else if (bAct === 'download') {
           var names = Object.keys(state.selected);
           var dlSeq = Promise.resolve();
@@ -2233,12 +3146,16 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         var f = findFileByKey(actBtn.getAttribute('data-key'));
         if (!f) return;
         if (act === 'toggle') toggleEnableFile(f);
+        else if (act === 'verify') verifyLivenessFile(f);
         else if (act === 'models') openModelsModal(f);
         else if (act === 'edit') openEditModal(f);
         else if (act === 'refresh') manualRefreshFile(f);
         else if (act === 'reset-cd') resetCooldownFile(f);
         else if (act === 'probe-quota') probeLiveQuota(f);
-        else if (act === 'relogin') startReloginFlow(f);
+        else if (act === 'consume-reset') {
+          state.modal = { type: 'confirm-reset-credit', file: f };
+          renderModal();
+        } else if (act === 'relogin') startReloginFlow(f);
         else if (act === 'more') {
           var fk = fileKey(f);
           if (state.openMenuKey === fk) {
@@ -2257,6 +3174,15 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       var target = e.target;
       if (!target) return;
 
+      // Sort dropdown
+      if (target.getAttribute('data-afl-sort-select') === '1') {
+        state.sortKey = target.value || 'default';
+        state.sortDir = 'asc';
+        state.page = 1;
+        renderListRoot();
+        return;
+      }
+
       // Column toggle
       var colKey = target.getAttribute('data-afl-col');
       if (colKey) {
@@ -2270,7 +3196,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (target.getAttribute('data-afl-sel-all') === '1') {
         var filtered = getFilteredAndSorted();
         var start = (state.page - 1) * state.pageSize;
-        var pageItems = filtered.slice(start, start + state.pageSize);
+        var pageItems = state.grouped ? filtered : filtered.slice(start, start + state.pageSize);
         pageItems.forEach(function (f) {
           if (isRuntimeOnly(f)) return;
           if (target.checked) state.selected[f.name] = true;
@@ -2320,7 +3246,6 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var target = e.target;
     if (!target || !target.closest) return;
 
-    // Overflow menu click
     var menuItem = target.closest('[data-afl-menu-act]');
     if (menuItem) {
       var mAct = menuItem.getAttribute('data-afl-menu-act');
@@ -2330,7 +3255,12 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       renderOverflowMenu();
       if (!mf) return;
       if (mAct === 'download') downloadFile(mf.name);
-      else if (mAct === 'reset-cd') resetCooldownFile(mf);
+      else if (mAct === 'verify') verifyLivenessFile(mf);
+      else if (mAct === 'probe-quota') probeLiveQuota(mf);
+      else if (mAct === 'consume-reset') {
+        state.modal = { type: 'confirm-reset-credit', file: mf };
+        renderModal();
+      } else if (mAct === 'reset-cd') resetCooldownFile(mf);
       else if (mAct === 'relogin') startReloginFlow(mf);
       else if (mAct === 'delete') {
         state.modal = { type: 'confirm-delete', names: [mf.name] };
@@ -2339,7 +3269,6 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       return;
     }
 
-    // Modal clicks
     if (target.id === 'cpa-afl-modal-bg' || target.closest('[data-afl-modal-close="1"]')) {
       state.modal = null;
       renderModal();
@@ -2364,8 +3293,14 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       deleteFilesByNames(namesToDel);
       return;
     }
+    if (target.closest('[data-afl-confirm-reset-credit="1"]') && state.modal && state.modal.type === 'confirm-reset-credit') {
+      var targetFile = state.modal.file;
+      state.modal = null;
+      renderModal();
+      consumeResetCreditFile(targetFile);
+      return;
+    }
 
-    // Close popovers on outside click
     if (state.openMenuKey && !target.closest('#cpa-afl-overflow-menu')) {
       state.openMenuKey = '';
       state.openMenuRect = null;

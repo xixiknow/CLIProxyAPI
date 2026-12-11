@@ -573,6 +573,37 @@ func (c *Client) RefreshAllAuthFiles() error {
 	return c.postJSONV8("/v8/management/credentials/refresh", "/v0/management/auth-files/refresh", map[string]any{"all": true})
 }
 
+// VerifyAuthFile runs a live liveness probe for one auth credential on the v8 API.
+// When use_siwc is enabled on a Codex credential, the server enforces SIWC-only probing.
+func (c *Client) VerifyAuthFile(name string) (map[string]any, error) {
+	return c.postJSONV8Result("/v8/management/credentials/verify", map[string]any{"name": name})
+}
+
+// RefreshCodexQuota fetches live Codex /wham/usage and reset credits for one credential on the v8 API.
+func (c *Client) RefreshCodexQuota(name string) (map[string]any, error) {
+	return c.postJSONV8Result("/v8/management/credentials/codex-quota/refresh", map[string]any{"name": name})
+}
+
+func (c *Client) postJSONV8Result(v8Path string, body any) (map[string]any, error) {
+	jsonBody, err := json.Marshal(body)
+	if err != nil {
+		return nil, err
+	}
+	data, code, _, errReq := c.doRequest("POST", v8Path, strings.NewReader(string(jsonBody)))
+	if errReq != nil {
+		return nil, errReq
+	}
+	var parsed map[string]any
+	_ = json.Unmarshal(data, &parsed)
+	if code >= 400 {
+		if msg, ok := parsed["error"].(string); ok && strings.TrimSpace(msg) != "" {
+			return parsed, fmt.Errorf("HTTP %d: %s", code, msg)
+		}
+		return parsed, fmt.Errorf("HTTP %d: %s", code, strings.TrimSpace(string(data)))
+	}
+	return parsed, nil
+}
+
 func (c *Client) postJSONV8(v8Path, v0Path string, body any) error {
 	jsonBody, err := json.Marshal(body)
 	if err != nil {

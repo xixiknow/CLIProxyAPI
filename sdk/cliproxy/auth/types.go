@@ -152,8 +152,9 @@ type Auth struct {
 	// LastRenewalVerifiedAt records when the current credential version last completed a token refresh.
 	LastRenewalVerifiedAt time.Time `json:"-"`
 
-	Success int64 `json:"-"`
-	Failed  int64 `json:"-"`
+	Success     int64           `json:"-"`
+	Failed      int64           `json:"-"`
+	ErrorCounts AuthErrorCounts `json:"-"`
 
 	// cooldownRecordedSeq is the execution sequence watermark captured when
 	// the current auth-level cooldown was recorded. Successes from executions
@@ -1109,6 +1110,47 @@ func IsCodexClientRequest(ctx context.Context, clientHeaders ...http.Header) boo
 			if IsCodexClientUserAgent(headerValueFromHTTPHeader(ginCtx.Request.Header, "User-Agent")) {
 				return true
 			}
+		}
+	}
+	return false
+}
+
+type codexForceSIWCOnlyContextKey struct{}
+
+// WithCodexForceSIWC marks ctx so that any auth with use_siwc=true MUST execute
+// and refresh via SIWC only and never touch the outer Codex OAuth credential or endpoint.
+func WithCodexForceSIWC(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	ctx = context.WithValue(ctx, codexForceSIWCBypassContextKey{}, false)
+	ctx = context.WithValue(ctx, codexAllowSIWCForCodexClientsContextKey{}, true)
+	ctx = context.WithValue(ctx, codexForceSIWCOnlyContextKey{}, true)
+	return ctx
+}
+
+// IsCodexForceSIWC reports whether ctx requires SIWC-only execution and refresh.
+func IsCodexForceSIWC(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(codexForceSIWCOnlyContextKey{}).(bool)
+	return v
+}
+
+// HasCodexSIWCCredentials reports whether a holds either a non-empty SIWC access token
+// or a non-empty SIWC refresh token in metadata["siwc"].
+func HasCodexSIWCCredentials(a *Auth) bool {
+	if a == nil || a.Metadata == nil {
+		return false
+	}
+	siwcMap, ok := a.Metadata["siwc"].(map[string]any)
+	if !ok || len(siwcMap) == 0 {
+		return false
+	}
+	for _, key := range []string{"access_token", "access", "refresh_token", "refresh"} {
+		if tok, okTok := siwcMap[key].(string); okTok && strings.TrimSpace(tok) != "" {
+			return true
 		}
 	}
 	return false

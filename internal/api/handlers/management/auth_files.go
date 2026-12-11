@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -21,6 +22,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/credentialweight"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageledger"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	log "github.com/sirupsen/logrus"
 )
@@ -905,6 +907,51 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 			}
 			entry["renewal_event"] = event
 		}
+
+		// Extended v8 operator dimensions: sanitized routing metadata, subscription expiry,
+		// live in-flight/RPM load, scheduling caps, cached Codex quota, and usage ledger.
+		if prefix := strings.TrimSpace(auth.Prefix); prefix != "" {
+			entry["prefix"] = prefix
+		}
+		if proxyRaw := strings.TrimSpace(auth.ProxyURL); proxyRaw != "" {
+			entry["proxy_configured"] = true
+			entry["proxy_label"] = sanitizeProxyLabel(proxyRaw)
+		} else {
+			entry["proxy_configured"] = false
+		}
+		if subExp, subSrc := coreauth.AuthSubscriptionExpiresAt(auth); subExp != "" {
+			entry["subscription_expires_at"] = subExp
+			entry["subscription_expires_source"] = subSrc
+		}
+		if h.authManager != nil {
+			entry["in_flight"] = h.authManager.InFlightCountForAuth(auth.ID)
+			entry["rpm"] = h.authManager.AuthRPMCount(auth.ID, nowUTC)
+		}
+		if maxConc := coreauth.AuthMaxConcurrency(auth); maxConc > 0 {
+			entry["max_concurrency"] = maxConc
+		}
+		if maxRPM := coreauth.AuthMaxRPM(auth); maxRPM > 0 {
+			entry["max_rpm"] = maxRPM
+		}
+		if ah, okAH := coreauth.AuthActiveHours(auth); okAH && ah != nil {
+			entry["active_hours"] = ah
+			active, nextStart := coreauth.IsWithinActiveHours(ah, nowUTC)
+			entry["active_hours_active"] = active
+			if !active && !nextStart.IsZero() {
+				entry["active_hours_next_start"] = nextStart.UTC().Format(time.RFC3339)
+			}
+		}
+		if h.authManager != nil && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+			if snap := h.authManager.CodexQuotaSnapshot(auth.ID); snap != nil {
+				entry["codex_quota"] = snap
+			}
+		}
+		if ledger := usageledger.Global(); ledger != nil {
+			if summary := ledger.SummaryForAuth(auth.ID, auth.Index, time.Now()); summary != nil {
+				entry["usage_summary"] = summary
+			}
+		}
+		entry["error_counts"] = auth.ErrorCounts
 	}
 	if quota.v8 && strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		entry["siwc_bind_supported"] = siwcBindEligible(auth)
@@ -1121,11 +1168,49 @@ func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {
 	if v := claims.CodexAuthInfo.ChatgptSubscriptionActiveUntil; v != nil {
 		result["chatgpt_subscription_active_until"] = v
 	}
+	if len(claims.CodexAuthInfo.Organizations) > 0 {
+		chosen := claims.CodexAuthInfo.Organizations[0]
+		for _, org := range claims.CodexAuthInfo.Organizations {
+			if org.IsDefault {
+				chosen = org
+				break
+			}
+		}
+		if id := strings.TrimSpace(chosen.ID); id != "" {
+			result["organization_id"] = id
+		}
+		if title := strings.TrimSpace(chosen.Title); title != "" {
+			result["organization_title"] = title
+		}
+		if role := strings.TrimSpace(chosen.Role); role != "" {
+			result["organization_role"] = role
+		}
+		if strings.EqualFold(strings.TrimSpace(chosen.Title), "personal") || strings.TrimSpace(chosen.Title) == "" {
+			result["workspace_kind"] = "personal"
+		} else {
+			result["workspace_kind"] = "organization"
+		}
+	}
 
 	if len(result) == 0 {
 		return nil
 	}
 	return result
+}
+
+func sanitizeProxyLabel(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed == nil || parsed.Host == "" {
+		return "configured"
+	}
+	if parsed.Scheme != "" {
+		return parsed.Scheme + "://" + parsed.Host
+	}
+	return parsed.Host
 }
 
 func authEmail(auth *coreauth.Auth) string {

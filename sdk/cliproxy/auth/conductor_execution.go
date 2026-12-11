@@ -467,6 +467,7 @@ func (m *Manager) Execute(ctx context.Context, providers []string, req cliproxye
 	ctx = m.withCodexSIWCContext(ctx, opts)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
+	ctx = withAuthCapacityChecker(ctx, m)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -671,6 +672,7 @@ func (m *Manager) ExecuteCount(ctx context.Context, providers []string, req clip
 	ctx = m.withCodexSIWCContext(ctx, opts)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
+	ctx = withAuthCapacityChecker(ctx, m)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -769,6 +771,7 @@ func (m *Manager) ExecuteStream(ctx context.Context, providers []string, req cli
 	ctx = m.withCodexSIWCContext(ctx, opts)
 	ctx = coreusage.CaptureIdentity(ctx)
 	ctx = contextWithInFlightScope(ctx, scope)
+	ctx = withAuthCapacityChecker(ctx, m)
 	ctx = withRequestRefusedAuths(ctx)
 	ctx = withAntigravityRequestCredentialTracking(ctx, req, opts)
 	ctx = withAntigravityAttemptedModels(ctx)
@@ -1976,6 +1979,10 @@ func (m *Manager) executeMixedOnce(ctx context.Context, providers []string, req 
 		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
+			if auth != nil {
+				updateInFlightScopeAuth(ctx, auth.ID)
+				m.RecordAuthRPM(auth.ID, time.Now())
+			}
 		}
 		if errPick != nil {
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
@@ -2336,6 +2343,10 @@ func (m *Manager) executeCountMixedOnce(ctx context.Context, providers []string,
 		auth, executor, provider, errPick := m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 		if errPick == nil {
 			updateInFlightScopeProvider(ctx, provider)
+			if auth != nil {
+				updateInFlightScopeAuth(ctx, auth.ID)
+				m.RecordAuthRPM(auth.ID, time.Now())
+			}
 		}
 		if errPick != nil {
 			if shouldReturnLastErrorOnPickFailure(homeMode, lastErr, errPick) {
@@ -2726,6 +2737,10 @@ func (m *Manager) executeStreamMixedOnce(ctx context.Context, providers []string
 			auth, executor, provider, errPick = m.pickNextMixedWithLazyDiscovery(ctx, providers, routeModel, pickOpts, tried)
 			if errPick == nil {
 				updateInFlightScopeProvider(ctx, provider)
+				if auth != nil {
+					updateInFlightScopeAuth(ctx, auth.ID)
+					m.RecordAuthRPM(auth.ID, time.Now())
+				}
 			}
 		}
 		if errPick != nil {
@@ -5053,6 +5068,13 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 		return auth, &Error{Code: "sign_in_required", Message: "credential requires sign-in before inference verification", HTTPStatus: http.StatusConflict}
 	}
 	provider := strings.ToLower(strings.TrimSpace(auth.Provider))
+	if provider == "codex" && IsCodexUseSIWC(auth) && !HasCodexSIWCCredentials(auth) {
+		return auth, &Error{
+			Code:       "siwc_credentials_missing",
+			Message:    "use_siwc is enabled on this credential: liveness probe must use SIWC and cannot fall back to Codex",
+			HTTPStatus: http.StatusUnauthorized,
+		}
+	}
 	executorKey := executorKeyFromAuth(auth)
 	if executorKey == "" {
 		executorKey = provider
@@ -5098,6 +5120,10 @@ func (m *Manager) VerifyInference(ctx context.Context, id, model string) (*Auth,
 	}
 	if errCtx := baseCtx.Err(); errCtx != nil {
 		return auth, errCtx
+	}
+	if provider == "codex" && IsCodexUseSIWC(auth) {
+		// Enforce SIWC-only probing whenever use_siwc is enabled; never bypass to Codex.
+		baseCtx = WithCodexForceSIWC(baseCtx)
 	}
 	baseCtx = m.WithAuthTransport(baseCtx, auth)
 	execCtx := syncMetadataSessionToContext(m.newUpstreamAttemptContext(baseCtx), opts.Metadata)

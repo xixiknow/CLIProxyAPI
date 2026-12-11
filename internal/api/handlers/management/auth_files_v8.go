@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/json"
 	"github.com/gin-gonic/gin"
@@ -611,7 +612,13 @@ func (h *Handler) VerifyAuthFileV8(c *gin.Context) {
 		return
 	}
 
+	probeChannel := strings.ToLower(strings.TrimSpace(targetAuth.Provider))
+	if probeChannel == "codex" && coreauth.IsCodexUseSIWC(targetAuth) {
+		probeChannel = "siwc"
+	}
+	startedAt := time.Now()
 	updated, errVerify := h.authManager.VerifyInference(c.Request.Context(), targetAuth.ID, model)
+	latencyMs := time.Since(startedAt).Milliseconds()
 	var entry gin.H
 	if updated != nil {
 		entry = h.buildAuthFileEntry(updated, authFileQuotaContext{v8: true})
@@ -625,9 +632,11 @@ func (h *Handler) VerifyAuthFileV8(c *gin.Context) {
 			status = statusCoder.StatusCode()
 		}
 		resp := gin.H{
-			"status":   "error",
-			"verified": false,
-			"error":    coreauth.SanitizeRenewalMessage(errVerify.Error()),
+			"status":        "error",
+			"verified":      false,
+			"probe_channel": probeChannel,
+			"latency_ms":    latencyMs,
+			"error":         coreauth.SanitizeRenewalMessage(errVerify.Error()),
 		}
 		if entry != nil {
 			resp["recovery_stage"] = entry["recovery_stage"]
@@ -640,8 +649,10 @@ func (h *Handler) VerifyAuthFileV8(c *gin.Context) {
 	}
 	verified := updated != nil && updated.InferenceVerified
 	resp := gin.H{
-		"status":   "ok",
-		"verified": verified,
+		"status":        "ok",
+		"verified":      verified,
+		"probe_channel": probeChannel,
+		"latency_ms":    latencyMs,
 	}
 	if entry != nil {
 		resp["recovery_stage"] = entry["recovery_stage"]

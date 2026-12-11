@@ -278,7 +278,10 @@ func (e *CodexExecutor) refreshLocked(ctx context.Context, auth *cliproxyauth.Au
 	}
 
 	_, hasOuter, needOuter := cliproxyauth.CodexOuterNeedsRefresh(auth, now)
-	if outerRefreshToken == "" && !homeEnabled {
+	if cliproxyauth.IsCodexForceSIWC(ctx) && codexUseSIWC(auth) {
+		hasOuter = false
+		needOuter = false
+	} else if outerRefreshToken == "" && !homeEnabled {
 		hasOuter = false
 		needOuter = false
 	} else if homeEnabled && !hasOuter {

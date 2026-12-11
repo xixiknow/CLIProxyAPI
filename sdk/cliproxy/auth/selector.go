@@ -1283,6 +1283,16 @@ func isAuthBlockedForModelWithOptions(ctx context.Context, auth *Auth, model str
 			return true, blockReasonOther, time.Time{}
 		}
 	}
+	if policy, okPolicy := AuthActiveHours(auth); okPolicy {
+		if active, nextStart := IsWithinActiveHours(policy, now); !active {
+			return true, blockReasonCooldown, nextStart
+		}
+	}
+	if checker := authCapacityCheckerFromContext(ctx); checker != nil {
+		if overCap, recoverAt := checker.isAuthOverCapacity(auth, now); overCap {
+			return true, blockReasonCooldown, recoverAt
+		}
+	}
 	if authForce := effectiveAuthForceUntil(auth); authForce.After(now) && auth.NextRetryAfter.After(now) {
 		next := authForce
 		if auth.Quota.Exceeded && auth.Quota.Reason == "credential_quota" && auth.Quota.NextRecoverAt.After(next) {

@@ -2284,6 +2284,7 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 				auth.Success++
 			} else {
 				auth.Failed++
+				auth.ErrorCounts.recordHTTPStatus(statusCodeFromResult(result.Error))
 			}
 		}
 		wasTOSSkippedBefore = m.shouldSkipAntigravityTOSRefresh(auth)
@@ -3053,6 +3054,9 @@ func (m *Manager) markResult(ctx context.Context, result Result) bool {
 			auth.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
 			if modelState != nil {
 				modelState.Quota.ObserveResponseHeadersForProvider(result.Provider, responseHeaders, now)
+			}
+			if strings.EqualFold(strings.TrimSpace(result.Provider), "codex") {
+				m.ObserveCodexQuotaHeaders(auth.ID, responseHeaders, now)
 			}
 		}
 

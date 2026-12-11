@@ -233,6 +233,10 @@ func (h *Handler) APICall(c *gin.Context) {
 		return
 	}
 
+	if auth != nil && resp.StatusCode >= 200 && resp.StatusCode < 300 && strings.Contains(urlStr, "/wham/usage") {
+		h.observeCodexWhamUsageBody(auth.ID, respBody)
+	}
+
 	c.JSON(http.StatusOK, apiCallResponse{
 		StatusCode: resp.StatusCode,
 		Header:     resp.Header,

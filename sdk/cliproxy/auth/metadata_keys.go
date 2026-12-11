@@ -4,6 +4,8 @@ package auth
 // credential metadata keys that previously also accepted config-style aliases.
 func CanonicalCredentialMetadataKey(key string) string {
 	switch key {
+	case "active-hours":
+		return "active_hours"
 	case "api-key":
 		return "api_key"
 	case "base-url":
@@ -14,6 +16,10 @@ func CanonicalCredentialMetadataKey(key string) string {
 		return "excluded_models"
 	case "fingerprint-profile":
 		return "fingerprint_profile"
+	case "max-concurrency":
+		return "max_concurrency"
+	case "max-rpm":
+		return "max_rpm"
 	case "model-aliases":
 		return "model_aliases"
 	case "openapi-location":
@@ -26,6 +32,8 @@ func CanonicalCredentialMetadataKey(key string) string {
 		return "request_retry"
 	case "request-scoped-errors":
 		return "request_scoped_errors"
+	case "subscription-expires-at":
+		return "subscription_expires_at"
 	case "tool-prefix-disabled":
 		return "tool_prefix_disabled"
 	default:

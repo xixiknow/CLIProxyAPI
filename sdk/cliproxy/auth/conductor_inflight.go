@@ -23,12 +23,14 @@ type inFlightTracker struct {
 	count          int64
 	oldestStarted  time.Time
 	byProvider     map[string]int64
+	byAuth         map[string]int64
 	inflightScopes map[*inFlightScope]time.Time
 }
 
 func newInFlightTracker() *inFlightTracker {
 	return &inFlightTracker{
 		byProvider:     make(map[string]int64),
+		byAuth:         make(map[string]int64),
 		inflightScopes: make(map[*inFlightScope]time.Time),
 	}
 }
@@ -37,7 +39,33 @@ func newInFlightTracker() *inFlightTracker {
 type inFlightScope struct {
 	tracker  *inFlightTracker
 	provider string
+	authID   string
 	done     sync.Once
+}
+
+// setAuthID updates the credential attribution of an in-flight scope without
+// changing the total count or its start time.
+func (s *inFlightScope) setAuthID(authID string) {
+	if s == nil || s.tracker == nil {
+		return
+	}
+	t := s.tracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if _, ok := t.inflightScopes[s]; !ok || s.authID == authID {
+		return
+	}
+	if s.authID != "" {
+		if next := t.byAuth[s.authID] - 1; next > 0 {
+			t.byAuth[s.authID] = next
+		} else {
+			delete(t.byAuth, s.authID)
+		}
+	}
+	s.authID = authID
+	if authID != "" {
+		t.byAuth[authID]++
+	}
 }
 
 // setProvider updates the provider attribution of an in-flight scope without
@@ -80,6 +108,13 @@ func (s *inFlightScope) end() {
 			t.byProvider[s.provider] = next
 		} else {
 			delete(t.byProvider, s.provider)
+		}
+		if s.authID != "" {
+			if next := t.byAuth[s.authID] - 1; next > 0 {
+				t.byAuth[s.authID] = next
+			} else {
+				delete(t.byAuth, s.authID)
+			}
 		}
 		if t.count == 0 {
 			t.oldestStarted = time.Time{}
@@ -143,6 +178,34 @@ func (m *Manager) InFlightSnapshot() InFlightSnapshot {
 		return InFlightSnapshot{ByProvider: map[string]int64{}}
 	}
 	return m.inFlightTracker.snapshot()
+}
+
+// InFlightCountForAuth returns the current standalone in-flight execution count for authID.
+func (m *Manager) InFlightCountForAuth(authID string) int64 {
+	if m == nil || m.inFlightTracker == nil || m.HomeEnabled() || authID == "" {
+		return 0
+	}
+	t := m.inFlightTracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.byAuth[authID]
+}
+
+// InFlightCountsByAuth returns a snapshot copy of per-auth standalone in-flight counts.
+func (m *Manager) InFlightCountsByAuth() map[string]int64 {
+	if m == nil || m.inFlightTracker == nil || m.HomeEnabled() {
+		return map[string]int64{}
+	}
+	t := m.inFlightTracker
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make(map[string]int64, len(t.byAuth))
+	for id, count := range t.byAuth {
+		if count > 0 {
+			out[id] = count
+		}
+	}
+	return out
 }
 
 // beginInFlight starts tracking one local execution. The returned scope must be
@@ -224,4 +287,13 @@ func updateInFlightScopeProvider(ctx context.Context, provider string) {
 	}
 	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
 	scope.setProvider(provider)
+}
+
+// updateInFlightScopeAuth re-attributes the request scope to the selected auth ID.
+func updateInFlightScopeAuth(ctx context.Context, authID string) {
+	if ctx == nil {
+		return
+	}
+	scope, _ := ctx.Value(inFlightScopeContextKey{}).(*inFlightScope)
+	scope.setAuthID(authID)
 }

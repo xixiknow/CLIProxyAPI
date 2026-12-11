@@ -455,6 +455,69 @@ func applyAuthFileFieldsPatch(targetAuth *coreauth.Auth, req map[string]json.Raw
 			}
 		} else if rootAuthFileField(fieldPath) == coreauth.AttributeWeight {
 			return &authFileFieldPatchError{message: "weight does not support nested fields"}
+		} else if fieldPath == "max_concurrency" || fieldPath == "max_rpm" {
+			if value == nil {
+				delete(targetAuth.Metadata, fieldPath)
+			} else {
+				numVal, okNum := value.(json.Number)
+				if !okNum {
+					return &authFileFieldPatchError{message: fieldPath + " must be a non-negative integer or null"}
+				}
+				parsed, errInt := numVal.Int64()
+				if errInt != nil || parsed < 0 {
+					return &authFileFieldPatchError{message: fieldPath + " must be a non-negative integer or null"}
+				}
+				if parsed == 0 {
+					delete(targetAuth.Metadata, fieldPath)
+				} else {
+					targetAuth.Metadata[fieldPath] = int(parsed)
+				}
+			}
+		} else if rootAuthFileField(fieldPath) == "max_concurrency" || rootAuthFileField(fieldPath) == "max_rpm" {
+			return &authFileFieldPatchError{message: rootAuthFileField(fieldPath) + " does not support nested fields"}
+		} else if fieldPath == "active_hours" {
+			if value == nil {
+				delete(targetAuth.Metadata, "active_hours")
+			} else {
+				policy, errPolicy := coreauth.ParseActiveHours(value)
+				if errPolicy != nil {
+					return &authFileFieldPatchError{message: errPolicy.Error()}
+				}
+				if policy == nil {
+					delete(targetAuth.Metadata, "active_hours")
+				} else {
+					m := map[string]any{
+						"start": policy.Start,
+						"end":   policy.End,
+					}
+					if policy.Timezone != "" {
+						m["timezone"] = policy.Timezone
+					}
+					targetAuth.Metadata["active_hours"] = m
+				}
+			}
+		} else if rootAuthFileField(fieldPath) == "active_hours" {
+			return &authFileFieldPatchError{message: "active_hours must be updated as a whole object or null"}
+		} else if fieldPath == "subscription_expires_at" {
+			if value == nil {
+				delete(targetAuth.Metadata, "subscription_expires_at")
+			} else {
+				rawStr, okStr := value.(string)
+				if !okStr {
+					return &authFileFieldPatchError{message: "subscription_expires_at must be an RFC3339 or YYYY-MM-DD string or null"}
+				}
+				normalized, errSub := coreauth.ValidateSubscriptionExpiresAt(rawStr)
+				if errSub != nil {
+					return &authFileFieldPatchError{message: errSub.Error()}
+				}
+				if normalized == "" {
+					delete(targetAuth.Metadata, "subscription_expires_at")
+				} else {
+					targetAuth.Metadata["subscription_expires_at"] = normalized
+				}
+			}
+		} else if rootAuthFileField(fieldPath) == "subscription_expires_at" {
+			return &authFileFieldPatchError{message: "subscription_expires_at does not support nested fields"}
 		} else if fieldPath == "headers" {
 			applyAuthFileHeadersPatch(targetAuth, value)
 		} else if errSet := setAuthFileMetadataValue(targetAuth.Metadata, fieldPath, value); errSet != nil {

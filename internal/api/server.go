@@ -29,6 +29,7 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/managementasset"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/redisqueue"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageledger"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/wstunnel"
 	sdkaccess "github.com/router-for-me/CLIProxyAPI/v8/sdk/access"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -250,6 +251,13 @@ func NewServer(cfg *config.Config, authManager *auth.Manager, accessManager *sdk
 	auth.SetTransientErrorCooldownSeconds(cfg.TransientErrorCooldownSeconds)
 	applySignatureCacheConfig(nil, cfg)
 	applyClaudeToolSearchConfig(cfg)
+	// Initialize per-account usage and USD spend ledger (file-persisted next to auths).
+	if cfg != nil {
+		ledgerPath := usageledger.DefaultFilePath(cfg.AuthDir)
+		ledger := usageledger.New(ledgerPath, cfg.ModelPricing)
+		usageledger.SetGlobal(ledger)
+		usageledger.EnsureGlobalRegistered()
+	}
 	// Initialize management handler
 	s.mgmt = managementHandlers.NewHandler(cfg, configFilePath, authManager)
 	s.mgmtV8 = managementv8.NewHandler(authManager)
@@ -462,6 +470,9 @@ func (s *Server) Stop(ctx context.Context) error {
 
 	if s.mgmt != nil {
 		s.mgmt.StopCodexAuthServiceMaintainer()
+	}
+	if ledger := usageledger.Global(); ledger != nil {
+		ledger.Close()
 	}
 
 	if s.keepAliveEnabled {
