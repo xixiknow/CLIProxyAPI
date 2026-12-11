@@ -1,0 +1,2628 @@
+package api
+
+import (
+	"bytes"
+	"strings"
+)
+
+const managementCodexAuthServiceUIScriptMarker = `id="cpa-codex-auth-service-ui"`
+
+const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-ui">
+(function () {
+  if (window.__cpaCodexAuthServiceUILoaded) return;
+  window.__cpaCodexAuthServiceUILoaded = true;
+
+  var STAGE_LABELS = {
+    queued: '排队中',
+    submitting: '提交任务',
+    initializing_session: '初始化会话',
+    authorizing: '初始化 OAuth 授权',
+    identifying: '提交账号邮箱',
+    verifying_password: '验证账号密码',
+    issuing_mfa: '发起 MFA 校验',
+    verifying_mfa: '验证 TOTP 动态码',
+    selecting_workspace: '自动选择工作区',
+    granting_consent: '确认动态 Agent 授权 (SIWC)',
+    capturing_callback: '捕获 OAuth 回调',
+    exchanging_token: '换取正式 Token',
+    verifying_identity: 'OIDC/JWKS 验签与身份核对',
+    saving_credential: '保存凭据并加载',
+    binding_siwc: '写入 SIWC 绑定',
+    siwc_authorizing: 'SIWC：初始化授权',
+    siwc_identifying: 'SIWC：提交账号',
+    siwc_verifying_password: 'SIWC：验证密码',
+    siwc_issuing_mfa: 'SIWC：发起 MFA',
+    siwc_verifying_mfa: 'SIWC：验证 TOTP',
+    siwc_selecting_workspace: 'SIWC：选择工作区',
+    siwc_granting_consent: 'SIWC：确认 Agent 授权',
+    siwc_capturing_callback: 'SIWC：捕获回调',
+    siwc_exchanging_token: 'SIWC：换取 Token',
+    siwc_verifying_identity: 'SIWC：验签核对身份',
+    siwc_binding_siwc: 'SIWC：写入绑定'
+  };
+  var PROXY_MODE_LABELS = {
+    direct: '直连 (proxy: null)',
+    global_proxy: '全局 proxy-url',
+    credential_proxy: '凭证绑定代理',
+    session_proxy: '本次登录代理'
+  };
+
+  var state = {
+    apiBase: '',
+    authHeader: '',
+    authValue: '',
+    configLoaded: false,
+    loadingConfig: false,
+    savingConfig: false,
+    checkingHealth: false,
+    configured: false,
+    globalProxyConfigured: false,
+    configForm: {
+      base_url: 'http://127.0.0.1:8788',
+      service_token: '',
+      clear_service_token: false,
+      service_token_file: '',
+      workspace_policy: 'auto',
+      has_service_token: false
+    },
+    configStatusText: '',
+    configStatusErr: false,
+    healthText: '',
+    healthOk: null,
+
+    // Codex OAuth modal state
+    modalMode: 'browser', // 'browser' | 'auto'
+    autoSubTab: 'single', // 'single' | 'batch'
+    showInlineConfig: false,
+
+    // Single login state
+    singleForm: {
+      email: '',
+      password: '',
+      mfa_secret: '',
+      workspace_policy: 'auto',
+      expected_account_id: '',
+      bind_siwc: false
+    },
+    singleBusy: false,
+    singleState: '',
+    singleTaskId: '',
+    singleStage: '',
+    singleProxyMode: '',
+    singleResult: null,
+    singleStatusText: '',
+    singleStatusErr: false,
+
+    // Batch login state
+    batchText: '',
+    batchConcurrency: 3,
+    batchWorkspacePolicy: 'auto',
+    batchBindSIWC: false,
+    batchRunning: false,
+    batchStopped: false,
+    batchItems: [], // { id, lineNo, email, password, mfa_secret, expected_account_id, status, stage, state, taskId, proxyMode, authId, accountId, planType, siwcBound, siwcError, error }
+
+    // SIWC Bind modal state (existing Codex credentials)
+    siwcModalMode: 'browser', // 'browser' | 'auto'
+    siwcSubTab: 'single',     // 'single' | 'batch'
+    siwcShowInlineConfig: false,
+    siwcTargets: [],
+    siwcTargetsLoaded: false,
+    siwcTargetsLoading: false,
+    siwcSingleForm: {
+      name: '',
+      email: '',
+      password: '',
+      mfa_secret: '',
+      agent_name: ''
+    },
+    siwcSingleBusy: false,
+    siwcSingleState: '',
+    siwcSingleTaskId: '',
+    siwcSingleStage: '',
+    siwcSingleProxyMode: '',
+    siwcSingleResult: null,
+    siwcSingleStatusText: '',
+    siwcSingleStatusErr: false,
+    siwcBatchText: '',
+    siwcBatchConcurrency: 3,
+    siwcBatchAgentName: '',
+    siwcBatchRunning: false,
+    siwcBatchStopped: false,
+    siwcBatchItems: []
+  };
+
+  var singlePollTimer = null;
+  var batchPollTimers = {};
+  var batchSeq = 0;
+  var siwcSinglePollTimer = null;
+  var siwcBatchPollTimers = {};
+  var siwcBatchSeq = 0;
+
+  function extractBaseFromURL(rawUrl) {
+    if (!rawUrl || typeof rawUrl !== 'string') return null;
+    var m = rawUrl.match(/^(https?:\/\/[^\/]+)?(.*?)(\/v(?:0|8)\/management(?:\/|$))/i);
+    if (!m) return null;
+    return (m[1] || '') + (m[2] || '');
+  }
+
+  function isManagementURL(rawUrl) {
+    return extractBaseFromURL(rawUrl) !== null;
+  }
+
+  function captureAuth(rawUrl, headerName, headerValue) {
+    if (!headerName || !headerValue) return;
+    var lower = String(headerName).toLowerCase();
+    if (lower !== 'authorization' && lower !== 'x-management-key') return;
+    var base = extractBaseFromURL(rawUrl);
+    if (base === null) return;
+    var changed = (state.authHeader !== headerName || state.authValue !== headerValue || state.apiBase !== base);
+    state.apiBase = base;
+    state.authHeader = headerName;
+    state.authValue = headerValue;
+    if (changed || !state.configLoaded) {
+      loadConfig();
+    }
+    scheduleSync();
+  }
+
+  var origOpen = XMLHttpRequest.prototype.open;
+  var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
+  XMLHttpRequest.prototype.open = function (method, url) {
+    this.__cpaAuthSvcUrl = typeof url === 'string' ? url : '';
+    return origOpen.apply(this, arguments);
+  };
+  XMLHttpRequest.prototype.setRequestHeader = function (name, value) {
+    try {
+      if (this.__cpaAuthSvcUrl && isManagementURL(this.__cpaAuthSvcUrl)) {
+        captureAuth(this.__cpaAuthSvcUrl, name, value);
+      }
+    } catch (e) {}
+    return origSetHeader.apply(this, arguments);
+  };
+
+  var prevFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
+  if (prevFetch) {
+    window.fetch = function (input, init) {
+      try {
+        var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+        if (url && isManagementURL(url)) {
+          var headers = (init && init.headers) || (input && input.headers);
+          if (headers) {
+            if (typeof headers.forEach === 'function') {
+              headers.forEach(function (v, k) { captureAuth(url, k, v); });
+            } else if (Array.isArray(headers)) {
+              headers.forEach(function (pair) {
+                if (pair && pair.length >= 2) captureAuth(url, pair[0], pair[1]);
+              });
+            } else if (typeof headers === 'object') {
+              Object.keys(headers).forEach(function (k) { captureAuth(url, k, headers[k]); });
+            }
+          }
+        }
+      } catch (e) {}
+      return prevFetch.apply(window, arguments);
+    };
+  }
+
+  function apiURL(path) {
+    var base = state.apiBase || '';
+    if (base.endsWith('/')) base = base.slice(0, -1);
+    return base + path;
+  }
+
+  function authHeaders(extra) {
+    var h = {};
+    if (state.authHeader && state.authValue) {
+      h[state.authHeader] = state.authValue;
+    }
+    if (extra) {
+      Object.keys(extra).forEach(function (k) { h[k] = extra[k]; });
+    }
+    return h;
+  }
+
+  function getOAuthPageLoginProxy() {
+    var input = document.querySelector('[class*="LoginProxyField-module__root___"] input[inputmode="url"]')
+      || document.querySelector('[class*="OAuthPage-module__page___"] input[inputmode="url"]');
+    if (!input || typeof input.value !== 'string') return '';
+    return input.value.trim();
+  }
+
+  var styleEl = null;
+  function ensureStyles() {
+    if (styleEl || !document.head) return;
+    styleEl = document.createElement('style');
+    styleEl.id = 'cpa-codex-auth-service-ui-style';
+    styleEl.textContent = [
+      '.cpa-cas-seg{display:flex;gap:4px;padding:4px;border-radius:10px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);margin-bottom:14px;}',
+      '.cpa-cas-seg-btn{flex:1;border:none;background:transparent;color:var(--text-secondary,#4d4c52);padding:7px 10px;border-radius:7px;font-size:12px;font-weight:600;cursor:pointer;transition:all .15s ease;}',
+      '.cpa-cas-seg-btn.active{background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);box-shadow:0 1px 2px rgba(0,0,0,.08);}',
+      '.cpa-cas-subtabs{display:inline-flex;gap:4px;padding:3px;border-radius:8px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);}',
+      '.cpa-cas-subtab{border:none;background:transparent;color:var(--text-secondary,#4d4c52);padding:4px 10px;border-radius:6px;font-size:12px;font-weight:600;cursor:pointer;}',
+      '.cpa-cas-subtab.active{background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);}',
+      '.cpa-cas-stack{display:flex;flex-direction:column;gap:12px;}',
+      '.cpa-cas-topbar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}',
+      '.cpa-cas-link-btn{border:none;background:transparent;color:var(--primary-color,#0e3f66);cursor:pointer;font-size:12px;font-weight:600;padding:2px 4px;text-decoration:underline;text-underline-offset:2px;}',
+      '.cpa-cas-field{display:flex;flex-direction:column;gap:4px;}',
+      '.cpa-cas-grid2{display:grid;grid-template-columns:1fr 1fr;gap:10px;}',
+      '.cpa-cas-label{font-size:12px;font-weight:600;color:var(--text-primary,#16161a);display:flex;align-items:center;justify-content:space-between;gap:6px;}',
+      '.cpa-cas-hint{font-size:11px;color:var(--text-secondary,#4d4c52);line-height:1.45;}',
+      '.cpa-cas-input,.cpa-cas-select,.cpa-cas-textarea{width:100%;padding:8px 10px;border-radius:8px;border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-primary,#fbfaf6);color:var(--text-primary,#16161a);font-size:13px;outline:none;font-family:inherit;}',
+      '.cpa-cas-textarea{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;min-height:108px;resize:vertical;line-height:1.45;}',
+      '.cpa-cas-input:focus,.cpa-cas-select:focus,.cpa-cas-textarea:focus{border-color:var(--primary-color,#0e3f66);}',
+      '.cpa-cas-proxy-note{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:7px 10px;border-radius:8px;font-size:12px;background:var(--bg-secondary,#efece5);border:1px solid var(--border-color,#e0dcd2);color:var(--text-secondary,#4d4c52);}',
+      '.cpa-cas-code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--text-primary,#16161a);word-break:break-all;}',
+      '.cpa-cas-banner{padding:9px 11px;border-radius:8px;font-size:12px;line-height:1.45;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);color:var(--text-primary,#16161a);}',
+      '.cpa-cas-banner.warn{border-color:var(--warning-border,#b4530952);background:var(--warning-bg,#b453091a);color:var(--warning-text,#8a4005);}',
+      '.cpa-cas-banner.ok{border-color:var(--success-badge-border,#1b7d5252);background:var(--success-badge-bg,#1b7d521a);color:var(--success-badge-text,#165f3f);}',
+      '.cpa-cas-banner.err{border-color:var(--failure-badge-border,#c43a2c52);background:var(--failure-badge-bg,#c43a2c1a);color:var(--failure-badge-text,#9e2e22);}',
+      '.cpa-cas-actions{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}',
+      '.cpa-cas-btn{border:1px solid var(--border-primary,#cdc8bc);background:var(--bg-secondary,#efece5);color:var(--text-primary,#16161a);border-radius:8px;padding:8px 14px;font-size:13px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:6px;transition:all .15s ease;}',
+      '.cpa-cas-btn:hover:not(:disabled){background:var(--bg-hover,#e3dfd6);}',
+      '.cpa-cas-btn.primary{background:var(--primary-solid,#0e3f66);border-color:var(--primary-solid,#0e3f66);color:var(--primary-contrast,#fff);}',
+      '.cpa-cas-btn.primary:hover:not(:disabled){background:var(--primary-solid-hover,#15507f);border-color:var(--primary-solid-hover,#15507f);}',
+      '.cpa-cas-btn.danger{background:var(--error-color,#c43a2c);border-color:var(--error-color,#c43a2c);color:#fff;}',
+      '.cpa-cas-btn:disabled{opacity:.55;cursor:not-allowed;}',
+      '.cpa-cas-check{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary,#4d4c52);cursor:pointer;}',
+      '.cpa-cas-batch-summary{display:flex;gap:10px;flex-wrap:wrap;font-size:12px;color:var(--text-secondary,#4d4c52);}',
+      '.cpa-cas-batch-list{display:flex;flex-direction:column;gap:6px;max-height:190px;overflow-y:auto;padding-right:2px;}',
+      '.cpa-cas-batch-item{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 9px;border-radius:7px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-primary,#fbfaf6);font-size:12px;}',
+      '.cpa-cas-batch-email{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--text-primary,#16161a);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:52%;}',
+      '.cpa-cas-batch-status{font-size:11px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:46%;text-align:right;color:var(--text-secondary,#4d4c52);}',
+      '.cpa-cas-batch-status.ok{color:var(--success-color,#1b7d52);}',
+      '.cpa-cas-batch-status.err{color:var(--error-color,#c43a2c);}',
+      '.cpa-cas-batch-status.run{color:var(--primary-color,#0e3f66);}',
+      '.cpa-cas-cfg-box{display:flex;flex-direction:column;gap:10px;padding-top:6px;width:100%;}',
+      '.cpa-cas-cfg-inline{padding:10px 12px;border-radius:9px;border:1px solid var(--border-color,#e0dcd2);background:var(--bg-secondary,#efece5);display:flex;flex-direction:column;gap:10px;}'
+    ].join('');
+    document.head.appendChild(styleEl);
+  }
+
+  function loadConfig() {
+    if (!state.authHeader || !state.authValue || !prevFetch || state.loadingConfig) return;
+    state.loadingConfig = true;
+    renderAll();
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/config'), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (resp.status === 401 || resp.status === 403) {
+        state.configLoaded = false;
+        state.authValue = '';
+        return null;
+      }
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      state.loadingConfig = false;
+      if (!data) return;
+      state.configLoaded = true;
+      state.configured = Boolean(data.configured);
+      state.globalProxyConfigured = Boolean(data.global_proxy_configured);
+      state.configForm.base_url = data.base_url || 'http://127.0.0.1:8788';
+      state.configForm.service_token = '';
+      state.configForm.clear_service_token = false;
+      state.configForm.service_token_file = data.service_token_file || '';
+      state.configForm.workspace_policy = data.workspace_policy || 'auto';
+      state.configForm.has_service_token = Boolean(data.has_service_token);
+      state.singleForm.workspace_policy = state.configForm.workspace_policy;
+      state.batchWorkspacePolicy = state.configForm.workspace_policy;
+      renderAll();
+    }).catch(function (err) {
+      state.loadingConfig = false;
+      state.configStatusText = '读取配置失败: ' + (err && err.message ? err.message : err);
+      state.configStatusErr = true;
+      renderAll();
+    });
+  }
+
+  function saveConfig() {
+    if (!prevFetch || state.savingConfig) return;
+    state.savingConfig = true;
+    state.configStatusText = '保存配置中...';
+    state.configStatusErr = false;
+    renderAll();
+    var payload = {
+      base_url: state.configForm.base_url.trim(),
+      service_token: state.configForm.service_token.trim(),
+      clear_service_token: Boolean(state.configForm.clear_service_token),
+      service_token_file: state.configForm.service_token_file.trim(),
+      workspace_policy: state.configForm.workspace_policy || 'auto'
+    };
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/config'), {
+      method: 'PUT',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      state.savingConfig = false;
+      state.configured = Boolean(data.configured);
+      state.globalProxyConfigured = Boolean(data.global_proxy_configured);
+      state.configForm.base_url = data.base_url || 'http://127.0.0.1:8788';
+      state.configForm.service_token = '';
+      state.configForm.clear_service_token = false;
+      state.configForm.service_token_file = data.service_token_file || '';
+      state.configForm.workspace_policy = data.workspace_policy || 'auto';
+      state.configForm.has_service_token = Boolean(data.has_service_token);
+      state.singleForm.workspace_policy = state.configForm.workspace_policy;
+      state.batchWorkspacePolicy = state.configForm.workspace_policy;
+      state.configStatusText = '配置已保存并生效';
+      state.configStatusErr = false;
+      renderAll();
+    }).catch(function (err) {
+      state.savingConfig = false;
+      state.configStatusText = '保存失败: ' + (err && err.message ? err.message : err);
+      state.configStatusErr = true;
+      renderAll();
+    });
+  }
+
+  function checkHealth() {
+    if (!prevFetch || state.checkingHealth) return;
+    state.checkingHealth = true;
+    state.healthText = '检测连接中...';
+    state.healthOk = null;
+    renderAll();
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/health'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify({ base_url: state.configForm.base_url.trim() })
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok && (!body || body.ok === undefined)) {
+          throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        }
+        return body;
+      });
+    }).then(function (data) {
+      state.checkingHealth = false;
+      if (data && data.ok && data.ready) {
+        state.healthOk = true;
+        state.healthText = '连接正常 (engine=' + (data.engine || 'http') + ')';
+      } else {
+        state.healthOk = false;
+        state.healthText = '服务未就绪: ' + ((data && data.error) || 'not ready');
+      }
+      renderAll();
+    }).catch(function (err) {
+      state.checkingHealth = false;
+      state.healthOk = false;
+      state.healthText = '连接失败: ' + (err && err.message ? err.message : err);
+      renderAll();
+    });
+  }
+
+  function navigateTo(hashPath) {
+    try {
+      window.location.hash = '#' + hashPath;
+    } catch (e) {}
+  }
+
+  // ---- Single account login ----
+  function stopSinglePoll() {
+    if (singlePollTimer) {
+      clearTimeout(singlePollTimer);
+      singlePollTimer = null;
+    }
+  }
+
+  function startSingleLogin() {
+    if (!prevFetch || state.singleBusy) return;
+    if (!state.singleForm.email.trim() || !state.singleForm.password) {
+      state.singleStatusText = '请填写账号邮箱和密码';
+      state.singleStatusErr = true;
+      renderModalPanel();
+      return;
+    }
+    var loginProxy = getOAuthPageLoginProxy();
+    state.singleBusy = true;
+    state.singleResult = null;
+    state.singleState = '';
+    state.singleTaskId = '';
+    state.singleStage = 'submitting';
+    state.singleProxyMode = '';
+    state.singleStatusText = '正在提交认证任务...';
+    state.singleStatusErr = false;
+    renderModalPanel();
+
+    var payload = {
+      email: state.singleForm.email.trim(),
+      password: state.singleForm.password,
+      mfa_secret: state.singleForm.mfa_secret.trim(),
+      workspace_policy: state.singleForm.workspace_policy || state.configForm.workspace_policy || 'auto',
+      expected_account_id: state.singleForm.expected_account_id.trim(),
+      bind_siwc: Boolean(state.singleForm.bind_siwc)
+    };
+    if (loginProxy) {
+      payload.proxy_url = loginProxy;
+    }
+
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/login'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      state.singleState = data.state || '';
+      state.singleTaskId = data.task_id || '';
+      state.singleStage = data.stage || 'authorizing';
+      state.singleProxyMode = data.proxy_mode || '';
+      state.singleStatusText = '认证进行中...';
+      state.singleStatusErr = false;
+      renderModalPanel();
+      scheduleSinglePoll();
+    }).catch(function (err) {
+      state.singleBusy = false;
+      state.singleStage = '';
+      state.singleStatusText = '启动失败: ' + (err && err.message ? err.message : err);
+      state.singleStatusErr = true;
+      renderModalPanel();
+    });
+  }
+
+  function scheduleSinglePoll() {
+    if (!state.singleBusy || !state.singleState) return;
+    singlePollTimer = setTimeout(pollSingleStatus, 1000);
+  }
+
+  function pollSingleStatus() {
+    if (!state.singleBusy || !state.singleState || !prevFetch) return;
+    var activeState = state.singleState;
+    prevFetch(apiURL('/v8/management/oauth/status?state=' + encodeURIComponent(activeState)), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (state.singleState !== activeState) return;
+      if (data.stage) state.singleStage = data.stage;
+      if (data.proxy_mode) state.singleProxyMode = data.proxy_mode;
+      if (data.status === 'wait') {
+        renderModalPanel();
+        scheduleSinglePoll();
+        return;
+      }
+      stopSinglePoll();
+      state.singleBusy = false;
+      if (data.status === 'ok') {
+        state.singleResult = data;
+        state.singleForm.password = '';
+        state.singleForm.mfa_secret = '';
+        state.singleStatusText = '认证成功，凭据已保存';
+        state.singleStatusErr = false;
+      } else {
+        state.singleStatusText = '认证失败: ' + (data.error || 'unknown error');
+        state.singleStatusErr = true;
+      }
+      renderModalPanel();
+    }).catch(function (err) {
+      if (state.singleState !== activeState) return;
+      stopSinglePoll();
+      state.singleBusy = false;
+      state.singleStatusText = '状态轮询失败: ' + (err && err.message ? err.message : err);
+      state.singleStatusErr = true;
+      renderModalPanel();
+    });
+  }
+
+  function cancelSingleLogin() {
+    if (!state.singleState || !prevFetch) return;
+    var targetState = state.singleState;
+    stopSinglePoll();
+    state.singleBusy = false;
+    state.singleState = '';
+    state.singleStage = '';
+    state.singleStatusText = '已取消认证任务';
+    state.singleStatusErr = false;
+    renderModalPanel();
+    prevFetch(apiURL('/v8/management/oauth/session?state=' + encodeURIComponent(targetState)), {
+      method: 'DELETE',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).catch(function () {});
+  }
+
+  // ---- Batch login parser & bounded queue runner ----
+  function parseBatchText(raw) {
+    var lines = String(raw || '').split(/\r?\n/);
+    var valid = [];
+    var errors = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var trimmed = line.trim();
+      if (!trimmed || trimmed.charAt(0) === '#') continue;
+      var parts;
+      if (line.indexOf('----') !== -1) {
+        parts = line.split('----');
+      } else if (line.indexOf('\t') !== -1) {
+        parts = line.split('\t');
+      } else if (line.indexOf('|') !== -1) {
+        parts = line.split('|');
+      } else if (line.indexOf(',') !== -1) {
+        parts = line.split(',');
+      } else {
+        errors.push('第 ' + (i + 1) + ' 行缺少分隔符（支持 ---- / | / Tab / ,）');
+        continue;
+      }
+      var email = (parts[0] || '').trim();
+      var password = parts[1] !== undefined ? parts[1] : '';
+      var mfa = parts[2] !== undefined ? parts[2].trim() : '';
+      var acctId = parts[3] !== undefined ? parts[3].trim() : '';
+      if (!email || email.indexOf('@') === -1) {
+        errors.push('第 ' + (i + 1) + ' 行邮箱格式无效');
+        continue;
+      }
+      if (!password) {
+        errors.push('第 ' + (i + 1) + ' 行缺少密码');
+        continue;
+      }
+      valid.push({
+        id: ++batchSeq,
+        lineNo: i + 1,
+        email: email,
+        password: password,
+        mfa_secret: mfa,
+        expected_account_id: acctId,
+        status: 'queued',
+        stage: 'queued',
+        state: '',
+        taskId: '',
+        proxyMode: '',
+        authId: '',
+        accountId: '',
+        planType: '',
+        error: ''
+      });
+    }
+    return { valid: valid, errors: errors };
+  }
+
+  function startBatchLogin(itemsOverride) {
+    if (!prevFetch || state.batchRunning) return;
+    var items = itemsOverride;
+    if (!items) {
+      var parsed = parseBatchText(state.batchText);
+      if (parsed.valid.length === 0) {
+        state.batchItems = [];
+        renderModalPanel();
+        return;
+      }
+      items = parsed.valid;
+    }
+    state.batchItems = items;
+    state.batchRunning = true;
+    state.batchStopped = false;
+    renderModalPanel();
+    pumpBatchQueue();
+  }
+
+  function retryFailedBatchItems() {
+    if (state.batchRunning) return;
+    var failed = state.batchItems.filter(function (it) {
+      return (it.status === 'error' || it.status === 'canceled') && it.password;
+    });
+    if (failed.length === 0) return;
+    failed.forEach(function (it) {
+      it.status = 'queued';
+      it.stage = 'queued';
+      it.state = '';
+      it.taskId = '';
+      it.error = '';
+    });
+    state.batchRunning = true;
+    state.batchStopped = false;
+    renderModalPanel();
+    pumpBatchQueue();
+  }
+
+  function pumpBatchQueue() {
+    if (!state.batchRunning || state.batchStopped) {
+      checkBatchDone();
+      return;
+    }
+    var limit = Math.max(1, Math.min(16, Number(state.batchConcurrency) || 3));
+    var runningCount = 0;
+    for (var i = 0; i < state.batchItems.length; i++) {
+      if (state.batchItems[i].status === 'running') runningCount++;
+    }
+    for (var j = 0; j < state.batchItems.length && runningCount < limit; j++) {
+      var item = state.batchItems[j];
+      if (item.status === 'queued') {
+        runningCount++;
+        runBatchItem(item);
+      }
+    }
+    checkBatchDone();
+  }
+
+  function checkBatchDone() {
+    var hasActive = state.batchItems.some(function (it) {
+      return it.status === 'running' || (!state.batchStopped && it.status === 'queued');
+    });
+    if (!hasActive && state.batchRunning) {
+      state.batchRunning = false;
+      renderModalPanel();
+    }
+  }
+
+  function runBatchItem(item) {
+    item.status = 'running';
+    item.stage = 'submitting';
+    item.error = '';
+    renderModalPanel();
+
+    var loginProxy = getOAuthPageLoginProxy();
+    var payload = {
+      email: item.email,
+      password: item.password,
+      mfa_secret: item.mfa_secret || '',
+      workspace_policy: state.batchWorkspacePolicy || state.configForm.workspace_policy || 'auto',
+      expected_account_id: item.expected_account_id || '',
+      bind_siwc: Boolean(state.batchBindSIWC)
+    };
+    if (loginProxy) {
+      payload.proxy_url = loginProxy;
+    }
+
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/login'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      if (state.batchStopped) {
+        item.status = 'canceled';
+        item.stage = '';
+        if (data && data.state) {
+          prevFetch(apiURL('/v8/management/oauth/session?state=' + encodeURIComponent(data.state)), {
+            method: 'DELETE',
+            headers: authHeaders({ 'Accept': 'application/json' })
+          }).catch(function () {});
+        }
+        renderModalPanel();
+        pumpBatchQueue();
+        return;
+      }
+      item.state = data.state || '';
+      item.taskId = data.task_id || '';
+      item.stage = data.stage || 'authorizing';
+      item.proxyMode = data.proxy_mode || '';
+      renderModalPanel();
+      scheduleBatchItemPoll(item);
+    }).catch(function (err) {
+      item.status = 'error';
+      item.stage = '';
+      item.error = err && err.message ? err.message : String(err);
+      renderModalPanel();
+      pumpBatchQueue();
+    });
+  }
+
+  function scheduleBatchItemPoll(item) {
+    if (state.batchStopped || item.status !== 'running' || !item.state) return;
+    batchPollTimers[item.id] = setTimeout(function () { pollBatchItem(item); }, 1000);
+  }
+
+  function pollBatchItem(item) {
+    delete batchPollTimers[item.id];
+    if (state.batchStopped || item.status !== 'running' || !item.state || !prevFetch) return;
+    var activeState = item.state;
+    prevFetch(apiURL('/v8/management/oauth/status?state=' + encodeURIComponent(activeState)), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (item.state !== activeState || item.status !== 'running') return;
+      if (data.stage) item.stage = data.stage;
+      if (data.proxy_mode) item.proxyMode = data.proxy_mode;
+      if (data.status === 'wait') {
+        renderModalPanel();
+        scheduleBatchItemPoll(item);
+        return;
+      }
+      if (data.status === 'ok') {
+        item.status = 'ok';
+        item.stage = '';
+        item.authId = data.auth_id || '';
+        item.accountId = data.account_id || '';
+        item.planType = data.plan_type || '';
+        item.siwcBound = data.siwc_bound === true;
+        item.siwcError = data.siwc_error || '';
+        // Clear secrets in memory once imported.
+        item.password = '';
+        item.mfa_secret = '';
+      } else {
+        item.status = 'error';
+        item.stage = '';
+        item.error = data.error || 'unknown error';
+      }
+      renderModalPanel();
+      pumpBatchQueue();
+    }).catch(function (err) {
+      if (item.state !== activeState || item.status !== 'running') return;
+      item.status = 'error';
+      item.stage = '';
+      item.error = '轮询失败: ' + (err && err.message ? err.message : err);
+      renderModalPanel();
+      pumpBatchQueue();
+    });
+  }
+
+  function stopBatchLogin() {
+    state.batchStopped = true;
+    Object.keys(batchPollTimers).forEach(function (k) {
+      clearTimeout(batchPollTimers[k]);
+      delete batchPollTimers[k];
+    });
+    state.batchItems.forEach(function (item) {
+      if (item.status === 'queued') {
+        item.status = 'canceled';
+        item.stage = '';
+      } else if (item.status === 'running') {
+        var st = item.state;
+        item.status = 'canceled';
+        item.stage = '';
+        if (st && prevFetch) {
+          prevFetch(apiURL('/v8/management/oauth/session?state=' + encodeURIComponent(st)), {
+            method: 'DELETE',
+            headers: authHeaders({ 'Accept': 'application/json' })
+          }).catch(function () {});
+        }
+      }
+    });
+    state.batchRunning = false;
+    renderModalPanel();
+  }
+
+  // ---- Shared config form builder (used in /config Codex section AND optional inline quick-config) ----
+  function buildConfigFormContent() {
+    var box = document.createElement('div');
+    box.className = 'cpa-cas-cfg-box';
+
+    var grid = document.createElement('div');
+    grid.className = 'cpa-cas-grid2';
+
+    var baseWrap = document.createElement('div');
+    baseWrap.className = 'cpa-cas-field';
+    var baseLbl = document.createElement('label');
+    baseLbl.className = 'cpa-cas-label';
+    baseLbl.textContent = '服务地址 (base-url)';
+    var baseInput = document.createElement('input');
+    baseInput.type = 'text';
+    baseInput.className = 'cpa-cas-input';
+    baseInput.placeholder = 'http://127.0.0.1:8788';
+    baseInput.value = state.configForm.base_url;
+    baseInput.addEventListener('input', function (e) { state.configForm.base_url = e.target.value; });
+    baseWrap.appendChild(baseLbl);
+    baseWrap.appendChild(baseInput);
+
+    var policyWrap = document.createElement('div');
+    policyWrap.className = 'cpa-cas-field';
+    var policyLbl = document.createElement('label');
+    policyLbl.className = 'cpa-cas-label';
+    policyLbl.textContent = '默认工作区策略';
+    var policySel = document.createElement('select');
+    policySel.className = 'cpa-cas-select';
+    [
+      { v: 'auto', t: 'auto（历史→组织→个人）' },
+      { v: 'prefer_organization', t: 'prefer_organization（组织优先）' },
+      { v: 'prefer_personal', t: 'prefer_personal（个人优先）' }
+    ].forEach(function (opt) {
+      var o = document.createElement('option');
+      o.value = opt.v;
+      o.textContent = opt.t;
+      if ((state.configForm.workspace_policy || 'auto') === opt.v) o.selected = true;
+      policySel.appendChild(o);
+    });
+    policySel.addEventListener('change', function (e) { state.configForm.workspace_policy = e.target.value; });
+    policyWrap.appendChild(policyLbl);
+    policyWrap.appendChild(policySel);
+
+    grid.appendChild(baseWrap);
+    grid.appendChild(policyWrap);
+    box.appendChild(grid);
+
+    var tokenWrap = document.createElement('div');
+    tokenWrap.className = 'cpa-cas-field';
+    var tokenLbl = document.createElement('label');
+    tokenLbl.className = 'cpa-cas-label';
+    tokenLbl.textContent = '服务密钥 (service-token)';
+    var tokenInput = document.createElement('input');
+    tokenInput.type = 'password';
+    tokenInput.autocomplete = 'off';
+    tokenInput.className = 'cpa-cas-input';
+    tokenInput.placeholder = state.configForm.has_service_token ? '已保存密钥，留空保持不变' : '填写 SERVICE_TOKEN';
+    tokenInput.value = state.configForm.service_token;
+    tokenInput.addEventListener('input', function (e) { state.configForm.service_token = e.target.value; });
+    tokenWrap.appendChild(tokenLbl);
+    tokenWrap.appendChild(tokenInput);
+    if (state.configForm.has_service_token) {
+      var clearLbl = document.createElement('label');
+      clearLbl.className = 'cpa-cas-check';
+      var cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.checked = state.configForm.clear_service_token;
+      cb.addEventListener('change', function (e) { state.configForm.clear_service_token = e.target.checked; });
+      clearLbl.appendChild(cb);
+      clearLbl.appendChild(document.createTextNode('清除已保存的内联 service-token'));
+      tokenWrap.appendChild(clearLbl);
+    }
+    box.appendChild(tokenWrap);
+
+    var fileWrap = document.createElement('div');
+    fileWrap.className = 'cpa-cas-field';
+    var fileLbl = document.createElement('label');
+    fileLbl.className = 'cpa-cas-label';
+    fileLbl.textContent = '密钥文件路径 (service-token-file，可选)';
+    var fileInput = document.createElement('input');
+    fileInput.type = 'text';
+    fileInput.className = 'cpa-cas-input';
+    fileInput.placeholder = '例如 D:\\C-代码\\C-011-OpenProject\\codex-auth-service\\.local\\service-token';
+    fileInput.value = state.configForm.service_token_file;
+    fileInput.addEventListener('input', function (e) { state.configForm.service_token_file = e.target.value; });
+    var fileHint = document.createElement('div');
+    fileHint.className = 'cpa-cas-hint';
+    fileHint.textContent = '无代理直连场景（OAuth 页面不填登录代理且全局无 proxy-url）会发送 proxy: null，需确保 codex-auth-service 启动时已设置 AUTH_ALLOW_DIRECT=true。';
+    fileWrap.appendChild(fileLbl);
+    fileWrap.appendChild(fileInput);
+    fileWrap.appendChild(fileHint);
+    box.appendChild(fileWrap);
+
+    if (state.healthText) {
+      var hBox = document.createElement('div');
+      hBox.className = 'cpa-cas-banner ' + (state.healthOk === true ? 'ok' : (state.healthOk === false ? 'err' : ''));
+      hBox.textContent = state.healthText;
+      box.appendChild(hBox);
+    }
+    if (state.configStatusText) {
+      var sBox = document.createElement('div');
+      sBox.className = 'cpa-cas-banner ' + (state.configStatusErr ? 'err' : 'ok');
+      sBox.textContent = state.configStatusText;
+      box.appendChild(sBox);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'cpa-cas-actions';
+    var testBtn = document.createElement('button');
+    testBtn.type = 'button';
+    testBtn.className = 'cpa-cas-btn';
+    testBtn.disabled = state.checkingHealth || !state.authValue;
+    testBtn.textContent = state.checkingHealth ? '检测中...' : '测试连接';
+    testBtn.addEventListener('click', checkHealth);
+
+    var saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'cpa-cas-btn primary';
+    saveBtn.disabled = state.savingConfig || !state.authValue;
+    saveBtn.textContent = state.savingConfig ? '保存中...' : '保存配置';
+    saveBtn.addEventListener('click', saveConfig);
+
+    actions.appendChild(testBtn);
+    actions.appendChild(saveBtn);
+    box.appendChild(actions);
+
+    return box;
+  }
+
+  // ---- Mount 1: /config Codex visual section ----
+  var configRowEl = null;
+  function findCodexConfigAnchor() {
+    return document.getElementById('cfg-field-codexEstimateSIWCCacheWriteTokens')
+      || document.getElementById('cfg-field-codexAllowSIWCForCodexClients')
+      || document.getElementById('cfg-field-codexResponseSteering')
+      || document.getElementById('cfg-field-codexDisableCloaking');
+  }
+
+  function ensureConfigSectionMounted() {
+    var anchor = findCodexConfigAnchor();
+    if (!anchor || !anchor.parentElement) {
+      configRowEl = null;
+      return;
+    }
+    ensureStyles();
+    var existing = document.getElementById('cfg-field-codexAuthService');
+    if (existing) {
+      configRowEl = existing;
+      return;
+    }
+    var listEl = anchor.parentElement;
+    var row = document.createElement('div');
+    row.id = 'cfg-field-codexAuthService';
+    row.setAttribute('data-cpa-codex-auth-service-config', '1');
+    var rowBaseClass = anchor.className.replace(/\S*Field-module__rowToggle___\S*/g, '').trim();
+    var wideSample = document.querySelector('[class*="Field-module__rowWide___"]');
+    var wideClass = '';
+    if (wideSample) {
+      var wm = wideSample.className.match(/\S*Field-module__rowWide___\S*/);
+      if (wm) wideClass = wm[0];
+    }
+    var blockSample = document.querySelector('[class*="Field-module__rowBlock___"]');
+    var blockClass = '';
+    if (blockSample) {
+      var bm = blockSample.className.match(/\S*Field-module__rowBlock___\S*/);
+      if (bm) blockClass = bm[0];
+    }
+    row.className = [rowBaseClass, wideClass, blockClass].filter(Boolean).join(' ');
+    row.style.flexDirection = 'column';
+    row.style.alignItems = 'stretch';
+
+    var copy = document.createElement('div');
+    var anchorCopy = anchor.querySelector('[class*="Field-module__rowCopy___"]');
+    if (anchorCopy) copy.className = anchorCopy.className;
+
+    var labelLine = document.createElement('div');
+    var anchorLabelLine = anchor.querySelector('[class*="Field-module__rowLabelLine___"]');
+    if (anchorLabelLine) labelLine.className = anchorLabelLine.className;
+
+    var title = document.createElement('span');
+    var anchorLabel = anchor.querySelector('[class*="Field-module__rowLabel___"]');
+    if (anchorLabel) title.className = anchorLabel.className;
+    title.textContent = 'Codex 自动登录服务 (Auth Service)';
+    labelLine.appendChild(title);
+    copy.appendChild(labelLine);
+
+    var desc = document.createElement('div');
+    var anchorDesc = anchor.querySelector('[class*="Field-module__rowDescription___"]');
+    if (anchorDesc) {
+      desc.className = anchorDesc.className.replace(/\bvisually-hidden-focusable\b/g, '').trim();
+    } else {
+      desc.className = 'cpa-cas-hint';
+    }
+    desc.textContent = '配置外部 codex-auth-service（Callback v2），用于在 OAuth 页面通过账号密码/TOTP 执行单个或批量自动登录。对应配置：oauth.providers.codex.auth-service。';
+    copy.appendChild(desc);
+
+    var bodyHost = document.createElement('div');
+    bodyHost.setAttribute('data-cpa-cas-config-body', '1');
+    bodyHost.style.width = '100%';
+    bodyHost.style.marginTop = '8px';
+
+    row.appendChild(copy);
+    row.appendChild(bodyHost);
+
+    if (anchor.nextSibling) {
+      listEl.insertBefore(row, anchor.nextSibling);
+    } else {
+      listEl.appendChild(row);
+    }
+    configRowEl = row;
+    if (state.authValue && !state.configLoaded && !state.loadingConfig) {
+      loadConfig();
+    }
+    renderConfigSection();
+  }
+
+  function renderConfigSection() {
+    if (!configRowEl || !document.body.contains(configRowEl)) return;
+    var host = configRowEl.querySelector('[data-cpa-cas-config-body="1"]');
+    if (!host) return;
+    host.innerHTML = '';
+    host.appendChild(buildConfigFormContent());
+  }
+
+  // ---- Mount 2: /oauth native Codex OAuth modal unification ----
+  function findOpenCodexOAuthDialog() {
+    var dialogs = document.querySelectorAll('[class*="OAuthFlowDialog-module__dialog___"]');
+    for (var i = 0; i < dialogs.length; i++) {
+      var titleEl = dialogs[i].querySelector('[class*="OAuthFlowDialog-module__headingTitle___"]');
+      if (titleEl && titleEl.textContent && titleEl.textContent.trim() === 'Codex OAuth') {
+        return dialogs[i];
+      }
+    }
+    return null;
+  }
+
+  function ensureCodexModalMounted() {
+    var dialog = findOpenCodexOAuthDialog();
+    if (!dialog) return;
+    ensureStyles();
+
+    var nativeView = dialog.querySelector('[class*="OAuthFlowDialog-module__view___"]');
+    if (!nativeView || !nativeView.parentElement) return;
+    var modalBody = nativeView.parentElement;
+
+    var needsRender = false;
+    var switcher = modalBody.querySelector('[data-cpa-cas-mode-switcher="1"]');
+    if (!switcher) {
+      switcher = document.createElement('div');
+      switcher.className = 'cpa-cas-seg';
+      switcher.setAttribute('data-cpa-cas-mode-switcher', '1');
+      modalBody.insertBefore(switcher, nativeView);
+      needsRender = true;
+    }
+
+    var autoHost = modalBody.querySelector('[data-cpa-cas-auto-panel="1"]');
+    if (!autoHost) {
+      autoHost = document.createElement('div');
+      autoHost.setAttribute('data-cpa-cas-auto-panel', '1');
+      modalBody.appendChild(autoHost);
+      needsRender = true;
+      if (state.authValue && !state.configLoaded && !state.loadingConfig) {
+        loadConfig();
+      }
+    }
+
+    applyModalModeVisibility(dialog, nativeView, autoHost);
+    if (needsRender) {
+      renderModalSwitcher(switcher, dialog, nativeView, autoHost);
+      if (state.modalMode === 'auto') {
+        renderModalPanelInto(autoHost);
+      }
+    }
+  }
+
+  function applyModalModeVisibility(dialog, nativeView, autoHost) {
+    var footer = dialog.querySelector('.modal-footer');
+    var isAuto = state.modalMode === 'auto';
+    if (nativeView) nativeView.style.display = isAuto ? 'none' : '';
+    if (footer) footer.style.display = isAuto ? 'none' : '';
+    if (autoHost) autoHost.style.display = isAuto ? '' : 'none';
+  }
+
+  function renderModalSwitcher(switcher, dialog, nativeView, autoHost) {
+    switcher.innerHTML = '';
+    [
+      { id: 'browser', label: '浏览器授权登录' },
+      { id: 'auto', label: '自动登录 (Auth Service)' }
+    ].forEach(function (tab) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cpa-cas-seg-btn' + (state.modalMode === tab.id ? ' active' : '');
+      btn.setAttribute('data-cpa-cas-mode', tab.id);
+      btn.textContent = tab.label;
+      btn.addEventListener('click', function () {
+        state.modalMode = tab.id;
+        applyModalModeVisibility(dialog, nativeView, autoHost);
+        renderModalSwitcher(switcher, dialog, nativeView, autoHost);
+        if (state.modalMode === 'auto') {
+          if (state.authValue && !state.configLoaded && !state.loadingConfig) loadConfig();
+          renderModalPanelInto(autoHost);
+        }
+      });
+      switcher.appendChild(btn);
+    });
+  }
+
+  function buildProxyStatusNote() {
+    var loginProxy = getOAuthPageLoginProxy();
+    var note = document.createElement('div');
+    note.className = 'cpa-cas-proxy-note';
+    if (loginProxy) {
+      var lbl = document.createElement('span');
+      lbl.textContent = '使用 OAuth 登录代理：';
+      var code = document.createElement('code');
+      code.className = 'cpa-cas-code';
+      code.textContent = loginProxy;
+      note.appendChild(lbl);
+      note.appendChild(code);
+    } else if (state.globalProxyConfigured) {
+      note.textContent = '未填写登录代理：自动回退全局 proxy-url（在 OAuth 页顶部填写登录代理可覆盖）。';
+    } else {
+      note.textContent = '未填写登录代理：将以直连模式发送 proxy: null（需服务开启 AUTH_ALLOW_DIRECT=true）。';
+    }
+    return note;
+  }
+
+  function renderModalPanel() {
+    var dialog = findOpenCodexOAuthDialog();
+    if (!dialog) return;
+    var autoHost = dialog.querySelector('[data-cpa-cas-auto-panel="1"]');
+    if (!autoHost) return;
+    if (state.modalMode === 'auto') {
+      renderModalPanelInto(autoHost);
+    }
+  }
+
+  function renderModalPanelInto(host) {
+    host.innerHTML = '';
+    var stack = document.createElement('div');
+    stack.className = 'cpa-cas-stack';
+
+    var topbar = document.createElement('div');
+    topbar.className = 'cpa-cas-topbar';
+
+    var subtabs = document.createElement('div');
+    subtabs.className = 'cpa-cas-subtabs';
+    [
+      { id: 'single', label: '单个账号' },
+      { id: 'batch', label: '批量导入' }
+    ].forEach(function (t) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cpa-cas-subtab' + (state.autoSubTab === t.id ? ' active' : '');
+      b.setAttribute('data-cpa-cas-subtab', t.id);
+      b.textContent = t.label;
+      b.addEventListener('click', function () {
+        state.autoSubTab = t.id;
+        renderModalPanelInto(host);
+      });
+      subtabs.appendChild(b);
+    });
+    topbar.appendChild(subtabs);
+
+    var cfgToggle = document.createElement('button');
+    cfgToggle.type = 'button';
+    cfgToggle.className = 'cpa-cas-link-btn';
+    cfgToggle.textContent = state.showInlineConfig ? '收起服务配置' : (state.configured ? '服务配置' : '配置服务');
+    cfgToggle.addEventListener('click', function () {
+      state.showInlineConfig = !state.showInlineConfig;
+      renderModalPanelInto(host);
+    });
+    topbar.appendChild(cfgToggle);
+    stack.appendChild(topbar);
+
+    if (state.configLoaded && !state.configured) {
+      var warn = document.createElement('div');
+      warn.className = 'cpa-cas-banner warn';
+      warn.appendChild(document.createTextNode('尚未完成 codex-auth-service 配置（需填写服务地址与密钥）。'));
+      if (!state.showInlineConfig) {
+        var openCfgBtn = document.createElement('button');
+        openCfgBtn.type = 'button';
+        openCfgBtn.className = 'cpa-cas-link-btn';
+        openCfgBtn.style.marginLeft = '6px';
+        openCfgBtn.textContent = '立即展开配置';
+        openCfgBtn.addEventListener('click', function () {
+          state.showInlineConfig = true;
+          renderModalPanelInto(host);
+        });
+        warn.appendChild(openCfgBtn);
+      }
+      var goCfgBtn = document.createElement('button');
+      goCfgBtn.type = 'button';
+      goCfgBtn.className = 'cpa-cas-link-btn';
+      goCfgBtn.style.marginLeft = '6px';
+      goCfgBtn.textContent = '前往配置页';
+      goCfgBtn.addEventListener('click', function () { navigateTo('/config'); });
+      warn.appendChild(goCfgBtn);
+      stack.appendChild(warn);
+    }
+
+    if (state.showInlineConfig) {
+      var inlineCfg = document.createElement('div');
+      inlineCfg.className = 'cpa-cas-cfg-inline';
+      inlineCfg.appendChild(buildConfigFormContent());
+      stack.appendChild(inlineCfg);
+    }
+
+    stack.appendChild(buildProxyStatusNote());
+
+    if (state.autoSubTab === 'batch') {
+      renderBatchPane(stack);
+    } else {
+      renderSinglePane(stack);
+    }
+
+    host.appendChild(stack);
+  }
+
+  function renderSinglePane(stack) {
+    var emailWrap = document.createElement('div');
+    emailWrap.className = 'cpa-cas-field';
+    var emailLbl = document.createElement('label');
+    emailLbl.className = 'cpa-cas-label';
+    emailLbl.textContent = '账号邮箱';
+    var emailIn = document.createElement('input');
+    emailIn.type = 'email';
+    emailIn.className = 'cpa-cas-input';
+    emailIn.placeholder = 'account@example.com';
+    emailIn.value = state.singleForm.email;
+    emailIn.disabled = state.singleBusy;
+    emailIn.addEventListener('input', function (e) { state.singleForm.email = e.target.value; });
+    emailWrap.appendChild(emailLbl);
+    emailWrap.appendChild(emailIn);
+    stack.appendChild(emailWrap);
+
+    var gridCred = document.createElement('div');
+    gridCred.className = 'cpa-cas-grid2';
+
+    var pwdWrap = document.createElement('div');
+    pwdWrap.className = 'cpa-cas-field';
+    var pwdLbl = document.createElement('label');
+    pwdLbl.className = 'cpa-cas-label';
+    pwdLbl.textContent = '账号密码';
+    var pwdIn = document.createElement('input');
+    pwdIn.type = 'password';
+    pwdIn.autocomplete = 'off';
+    pwdIn.className = 'cpa-cas-input';
+    pwdIn.placeholder = '登录密码（不缓存）';
+    pwdIn.value = state.singleForm.password;
+    pwdIn.disabled = state.singleBusy;
+    pwdIn.addEventListener('input', function (e) { state.singleForm.password = e.target.value; });
+    pwdWrap.appendChild(pwdLbl);
+    pwdWrap.appendChild(pwdIn);
+
+    var mfaWrap = document.createElement('div');
+    mfaWrap.className = 'cpa-cas-field';
+    var mfaLbl = document.createElement('label');
+    mfaLbl.className = 'cpa-cas-label';
+    mfaLbl.textContent = 'TOTP 密钥（可选）';
+    var mfaIn = document.createElement('input');
+    mfaIn.type = 'password';
+    mfaIn.autocomplete = 'off';
+    mfaIn.className = 'cpa-cas-input';
+    mfaIn.placeholder = 'Base32 2FA 密钥，无则留空';
+    mfaIn.value = state.singleForm.mfa_secret;
+    mfaIn.disabled = state.singleBusy;
+    mfaIn.addEventListener('input', function (e) { state.singleForm.mfa_secret = e.target.value; });
+    mfaWrap.appendChild(mfaLbl);
+    mfaWrap.appendChild(mfaIn);
+
+    gridCred.appendChild(pwdWrap);
+    gridCred.appendChild(mfaWrap);
+    stack.appendChild(gridCred);
+
+    var gridWs = document.createElement('div');
+    gridWs.className = 'cpa-cas-grid2';
+
+    var polWrap = document.createElement('div');
+    polWrap.className = 'cpa-cas-field';
+    var polLbl = document.createElement('label');
+    polLbl.className = 'cpa-cas-label';
+    polLbl.textContent = '工作区策略';
+    var polSel = document.createElement('select');
+    polSel.className = 'cpa-cas-select';
+    polSel.disabled = state.singleBusy;
+    [
+      { v: 'auto', t: 'auto（默认）' },
+      { v: 'prefer_organization', t: 'prefer_organization' },
+      { v: 'prefer_personal', t: 'prefer_personal' }
+    ].forEach(function (opt) {
+      var o = document.createElement('option');
+      o.value = opt.v;
+      o.textContent = opt.t;
+      if ((state.singleForm.workspace_policy || 'auto') === opt.v) o.selected = true;
+      polSel.appendChild(o);
+    });
+    polSel.addEventListener('change', function (e) { state.singleForm.workspace_policy = e.target.value; });
+    polWrap.appendChild(polLbl);
+    polWrap.appendChild(polSel);
+
+    var acctWrap = document.createElement('div');
+    acctWrap.className = 'cpa-cas-field';
+    var acctLbl = document.createElement('label');
+    acctLbl.className = 'cpa-cas-label';
+    acctLbl.textContent = '指定工作区 ID（可选）';
+    var acctIn = document.createElement('input');
+    acctIn.type = 'text';
+    acctIn.className = 'cpa-cas-input';
+    acctIn.placeholder = '留空自动选择';
+    acctIn.value = state.singleForm.expected_account_id;
+    acctIn.disabled = state.singleBusy;
+    acctIn.addEventListener('input', function (e) { state.singleForm.expected_account_id = e.target.value; });
+    acctWrap.appendChild(acctLbl);
+    acctWrap.appendChild(acctIn);
+
+    gridWs.appendChild(polWrap);
+    gridWs.appendChild(acctWrap);
+    stack.appendChild(gridWs);
+
+    var bindSIWCLbl = document.createElement('label');
+    bindSIWCLbl.className = 'cpa-cas-check';
+    var bindSIWCCb = document.createElement('input');
+    bindSIWCCb.type = 'checkbox';
+    bindSIWCCb.checked = Boolean(state.singleForm.bind_siwc);
+    bindSIWCCb.disabled = state.singleBusy;
+    bindSIWCCb.setAttribute('data-cpa-cas-single-bind-siwc', '1');
+    bindSIWCCb.addEventListener('change', function (e) { state.singleForm.bind_siwc = Boolean(e.target.checked); });
+    bindSIWCLbl.appendChild(bindSIWCCb);
+    bindSIWCLbl.appendChild(document.createTextNode('登录成功后自动绑定 SIWC（Sign in with ChatGPT）'));
+    stack.appendChild(bindSIWCLbl);
+
+    if (state.singleBusy) {
+      var prog = document.createElement('div');
+      prog.className = 'cpa-cas-banner';
+      var stTitle = document.createElement('strong');
+      stTitle.textContent = '当前阶段：';
+      prog.appendChild(stTitle);
+      prog.appendChild(document.createTextNode(STAGE_LABELS[state.singleStage] || state.singleStage || '处理中'));
+      if (state.singleProxyMode) {
+        var pm = document.createElement('div');
+        pm.className = 'cpa-cas-code';
+        pm.textContent = '出口模式: ' + (PROXY_MODE_LABELS[state.singleProxyMode] || state.singleProxyMode);
+        prog.appendChild(pm);
+      }
+      stack.appendChild(prog);
+    }
+
+    if (state.singleResult) {
+      var r = state.singleResult;
+      var okBox = document.createElement('div');
+      okBox.className = 'cpa-cas-banner ok';
+      var okTitle = document.createElement('strong');
+      okTitle.textContent = '认证成功，凭据已保存';
+      okBox.appendChild(okTitle);
+      var addInfo = function (text) {
+        var d = document.createElement('div');
+        d.className = 'cpa-cas-code';
+        d.textContent = text;
+        okBox.appendChild(d);
+      };
+      if (r.auth_id) addInfo('文件: ' + r.auth_id);
+      if (r.email) addInfo('邮箱: ' + r.email);
+      if (r.account_id) addInfo('工作区: ' + r.account_id + (r.plan_type ? ' (' + r.plan_type + ')' : ''));
+      if (r.selection_reason) addInfo('选择原因: ' + r.selection_reason);
+      if (r.siwc_bound === true) {
+        addInfo('SIWC: 已绑定' + (r.siwc_client_id ? ' (' + r.siwc_client_id + ')' : ''));
+      } else if (r.siwc_error) {
+        addInfo('SIWC 绑定失败: ' + r.siwc_error);
+      }
+      stack.appendChild(okBox);
+    } else if (state.singleStatusText && state.singleStatusErr) {
+      var errBox = document.createElement('div');
+      errBox.className = 'cpa-cas-banner err';
+      errBox.textContent = state.singleStatusText;
+      stack.appendChild(errBox);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'cpa-cas-actions';
+    if (state.singleBusy) {
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'cpa-cas-btn danger';
+      cancelBtn.textContent = '取消认证任务';
+      cancelBtn.addEventListener('click', cancelSingleLogin);
+      actions.appendChild(cancelBtn);
+    } else {
+      var startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'cpa-cas-btn primary';
+      startBtn.disabled = !state.configured;
+      startBtn.textContent = '开始自动登录';
+      startBtn.addEventListener('click', startSingleLogin);
+      actions.appendChild(startBtn);
+      if (state.singleResult) {
+        var viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'cpa-cas-btn';
+        viewBtn.textContent = '查看凭证';
+        viewBtn.addEventListener('click', function () { navigateTo('/auth-files'); });
+        actions.appendChild(viewBtn);
+      }
+    }
+    stack.appendChild(actions);
+  }
+
+  function renderBatchPane(stack) {
+    var parsed = parseBatchText(state.batchText);
+
+    var textWrap = document.createElement('div');
+    textWrap.className = 'cpa-cas-field';
+    var lbl = document.createElement('label');
+    lbl.className = 'cpa-cas-label';
+    lbl.textContent = '账号列表（每行一个，支持 ---- / | / Tab / , 分隔）';
+    var ta = document.createElement('textarea');
+    ta.className = 'cpa-cas-textarea';
+    ta.autocomplete = 'off';
+    ta.spellcheck = false;
+    ta.disabled = state.batchRunning;
+    ta.placeholder = 'email----password\nemail----password----BASE32TOTPSECRET\nemail----password----BASE32TOTPSECRET----expected_account_id';
+    ta.value = state.batchText;
+    ta.addEventListener('input', function (e) {
+      state.batchText = e.target.value;
+      var infoEl = stack.querySelector('[data-cpa-cas-batch-parse-info="1"]');
+      if (infoEl) {
+        var p = parseBatchText(state.batchText);
+        var mfaCount = p.valid.filter(function (x) { return Boolean(x.mfa_secret); }).length;
+        infoEl.textContent = '已解析 ' + p.valid.length + ' 个有效账号（含 ' + mfaCount + ' 个 TOTP）' + (p.errors.length ? ' · ' + p.errors.length + ' 行格式错误：' + p.errors[0] : '');
+      }
+    });
+    var parseInfo = document.createElement('div');
+    parseInfo.className = 'cpa-cas-hint';
+    parseInfo.setAttribute('data-cpa-cas-batch-parse-info', '1');
+    var mfaCnt = parsed.valid.filter(function (x) { return Boolean(x.mfa_secret); }).length;
+    parseInfo.textContent = '已解析 ' + parsed.valid.length + ' 个有效账号（含 ' + mfaCnt + ' 个 TOTP）' + (parsed.errors.length ? ' · ' + parsed.errors.length + ' 行格式错误：' + parsed.errors[0] : '');
+    textWrap.appendChild(lbl);
+    textWrap.appendChild(ta);
+    textWrap.appendChild(parseInfo);
+    stack.appendChild(textWrap);
+
+    var gridOpts = document.createElement('div');
+    gridOpts.className = 'cpa-cas-grid2';
+
+    var concWrap = document.createElement('div');
+    concWrap.className = 'cpa-cas-field';
+    var concLbl = document.createElement('label');
+    concLbl.className = 'cpa-cas-label';
+    concLbl.textContent = '最大并发数（1–16）';
+    var concIn = document.createElement('input');
+    concIn.type = 'number';
+    concIn.min = '1';
+    concIn.max = '16';
+    concIn.className = 'cpa-cas-input';
+    concIn.value = String(state.batchConcurrency);
+    concIn.disabled = state.batchRunning;
+    concIn.addEventListener('change', function (e) {
+      var v = parseInt(e.target.value, 10);
+      state.batchConcurrency = isNaN(v) ? 3 : Math.max(1, Math.min(16, v));
+      e.target.value = String(state.batchConcurrency);
+    });
+    concWrap.appendChild(concLbl);
+    concWrap.appendChild(concIn);
+
+    var polWrap = document.createElement('div');
+    polWrap.className = 'cpa-cas-field';
+    var polLbl = document.createElement('label');
+    polLbl.className = 'cpa-cas-label';
+    polLbl.textContent = '工作区策略';
+    var polSel = document.createElement('select');
+    polSel.className = 'cpa-cas-select';
+    polSel.disabled = state.batchRunning;
+    [
+      { v: 'auto', t: 'auto（默认）' },
+      { v: 'prefer_organization', t: 'prefer_organization' },
+      { v: 'prefer_personal', t: 'prefer_personal' }
+    ].forEach(function (opt) {
+      var o = document.createElement('option');
+      o.value = opt.v;
+      o.textContent = opt.t;
+      if ((state.batchWorkspacePolicy || 'auto') === opt.v) o.selected = true;
+      polSel.appendChild(o);
+    });
+    polSel.addEventListener('change', function (e) { state.batchWorkspacePolicy = e.target.value; });
+    polWrap.appendChild(polLbl);
+    polWrap.appendChild(polSel);
+
+    gridOpts.appendChild(concWrap);
+    gridOpts.appendChild(polWrap);
+    stack.appendChild(gridOpts);
+
+    var batchSIWCLbl = document.createElement('label');
+    batchSIWCLbl.className = 'cpa-cas-check';
+    var batchSIWCCb = document.createElement('input');
+    batchSIWCCb.type = 'checkbox';
+    batchSIWCCb.checked = Boolean(state.batchBindSIWC);
+    batchSIWCCb.disabled = state.batchRunning;
+    batchSIWCCb.setAttribute('data-cpa-cas-batch-bind-siwc', '1');
+    batchSIWCCb.addEventListener('change', function (e) { state.batchBindSIWC = Boolean(e.target.checked); });
+    batchSIWCLbl.appendChild(batchSIWCCb);
+    batchSIWCLbl.appendChild(document.createTextNode('每个账号登录成功后自动绑定 SIWC（Sign in with ChatGPT）'));
+    stack.appendChild(batchSIWCLbl);
+
+    if (state.batchItems.length > 0) {
+      var okN = 0, runN = 0, waitN = 0, errN = 0;
+      state.batchItems.forEach(function (it) {
+        if (it.status === 'ok') okN++;
+        else if (it.status === 'running') runN++;
+        else if (it.status === 'queued') waitN++;
+        else errN++;
+      });
+      var summary = document.createElement('div');
+      summary.className = 'cpa-cas-batch-summary';
+      summary.textContent = '总计 ' + state.batchItems.length + ' · 成功 ' + okN + ' · 进行中 ' + runN + ' · 排队 ' + waitN + ' · 失败/取消 ' + errN;
+      stack.appendChild(summary);
+
+      var list = document.createElement('div');
+      list.className = 'cpa-cas-batch-list';
+      state.batchItems.forEach(function (it) {
+        var row = document.createElement('div');
+        row.className = 'cpa-cas-batch-item';
+        var em = document.createElement('span');
+        em.className = 'cpa-cas-batch-email';
+        em.title = it.email;
+        em.textContent = it.email;
+
+        var st = document.createElement('span');
+        var cls = 'cpa-cas-batch-status';
+        var txt = '';
+        if (it.status === 'ok') {
+          cls += ' ok';
+          var suffix = [];
+          if (it.planType) suffix.push(it.planType);
+          if (it.siwcBound) suffix.push('SIWC');
+          else if (it.siwcError) suffix.push('SIWC失败');
+          txt = '已导入' + (suffix.length ? ' (' + suffix.join(' · ') + ')' : '');
+        } else if (it.status === 'running') {
+          cls += ' run';
+          txt = STAGE_LABELS[it.stage] || it.stage || '进行中';
+        } else if (it.status === 'queued') {
+          txt = '排队中';
+        } else if (it.status === 'canceled') {
+          cls += ' err';
+          txt = '已取消';
+        } else {
+          cls += ' err';
+          txt = it.error || '失败';
+        }
+        st.className = cls;
+        st.title = txt;
+        st.textContent = txt;
+
+        row.appendChild(em);
+        row.appendChild(st);
+        list.appendChild(row);
+      });
+      stack.appendChild(list);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'cpa-cas-actions';
+    if (state.batchRunning) {
+      var stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'cpa-cas-btn danger';
+      stopBtn.textContent = '停止全部任务';
+      stopBtn.addEventListener('click', stopBatchLogin);
+      actions.appendChild(stopBtn);
+    } else {
+      var startBatchBtn = document.createElement('button');
+      startBatchBtn.type = 'button';
+      startBatchBtn.className = 'cpa-cas-btn primary';
+      startBatchBtn.disabled = !state.configured;
+      startBatchBtn.textContent = '开始批量登录';
+      startBatchBtn.addEventListener('click', function () { startBatchLogin(); });
+      actions.appendChild(startBatchBtn);
+
+      var hasRetryable = state.batchItems.some(function (it) {
+        return (it.status === 'error' || it.status === 'canceled') && Boolean(it.password);
+      });
+      if (hasRetryable) {
+        var retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'cpa-cas-btn';
+        retryBtn.textContent = '重试失败项';
+        retryBtn.addEventListener('click', retryFailedBatchItems);
+        actions.appendChild(retryBtn);
+      }
+      var hasSucceeded = state.batchItems.some(function (it) { return it.status === 'ok'; });
+      if (hasSucceeded) {
+        var viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'cpa-cas-btn';
+        viewBtn.textContent = '查看凭证';
+        viewBtn.addEventListener('click', function () { navigateTo('/auth-files'); });
+        actions.appendChild(viewBtn);
+      }
+    }
+    stack.appendChild(actions);
+  }
+
+  // ---- Mount 3: /oauth native SIWC Bind modal unification ----
+  function findOpenSIWCBindDialog() {
+    var dialogs = document.querySelectorAll('[class*="OAuthFlowDialog-module__dialog___"]');
+    for (var i = 0; i < dialogs.length; i++) {
+      var titleEl = dialogs[i].querySelector('[class*="OAuthFlowDialog-module__headingTitle___"]');
+      var captionEl = dialogs[i].querySelector('[class*="OAuthFlowDialog-module__headingCaption___"]');
+      var title = titleEl && titleEl.textContent ? titleEl.textContent.trim() : '';
+      var caption = captionEl && captionEl.textContent ? captionEl.textContent.trim() : '';
+      if (title && title !== 'Codex OAuth' && title.indexOf('SIWC') !== -1 && caption.indexOf('Codex') !== -1) {
+        return dialogs[i];
+      }
+    }
+    return null;
+  }
+
+  function loadSIWCTargets() {
+    if (!state.authHeader || !state.authValue || !prevFetch || state.siwcTargetsLoading) return;
+    state.siwcTargetsLoading = true;
+    renderSIWCModalPanel();
+    prevFetch(apiURL('/v8/management/credentials'), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      state.siwcTargetsLoading = false;
+      state.siwcTargetsLoaded = true;
+      var files = (data && Array.isArray(data.files)) ? data.files : [];
+      state.siwcTargets = files.filter(function (f) {
+        if (!f) return false;
+        if (f.siwc_bind_supported === true) return true;
+        var p = String(f.provider || f.type || '').toLowerCase();
+        return p === 'codex' && f.runtime_only !== true;
+      });
+      if (!state.siwcSingleForm.name && state.siwcTargets.length > 0) {
+        var first = state.siwcTargets[0];
+        state.siwcSingleForm.name = first.name || first.id || '';
+        if (!state.siwcSingleForm.email && first.email) {
+          state.siwcSingleForm.email = first.email;
+        }
+      }
+      renderSIWCModalPanel();
+    }).catch(function () {
+      state.siwcTargetsLoading = false;
+      renderSIWCModalPanel();
+    });
+  }
+
+  function stopSIWCSinglePoll() {
+    if (siwcSinglePollTimer) {
+      clearTimeout(siwcSinglePollTimer);
+      siwcSinglePollTimer = null;
+    }
+  }
+
+  function startSIWCSingleBind() {
+    if (!prevFetch || state.siwcSingleBusy) return;
+    if (!state.siwcSingleForm.name.trim()) {
+      state.siwcSingleStatusText = '请选择要绑定 SIWC 的 Codex 凭证';
+      state.siwcSingleStatusErr = true;
+      renderSIWCModalPanel();
+      return;
+    }
+    if (!state.siwcSingleForm.password) {
+      state.siwcSingleStatusText = '请填写账号密码';
+      state.siwcSingleStatusErr = true;
+      renderSIWCModalPanel();
+      return;
+    }
+    var loginProxy = getOAuthPageLoginProxy();
+    state.siwcSingleBusy = true;
+    state.siwcSingleResult = null;
+    state.siwcSingleState = '';
+    state.siwcSingleTaskId = '';
+    state.siwcSingleStage = 'submitting';
+    state.siwcSingleProxyMode = '';
+    state.siwcSingleStatusText = '正在提交 SIWC 自动绑定任务...';
+    state.siwcSingleStatusErr = false;
+    renderSIWCModalPanel();
+
+    var payload = {
+      name: state.siwcSingleForm.name.trim(),
+      email: state.siwcSingleForm.email.trim(),
+      password: state.siwcSingleForm.password,
+      mfa_secret: state.siwcSingleForm.mfa_secret.trim(),
+      agent_name: state.siwcSingleForm.agent_name.trim()
+    };
+    if (loginProxy) {
+      payload.proxy_url = loginProxy;
+    }
+
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/siwc-bind'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      state.siwcSingleState = data.state || '';
+      state.siwcSingleTaskId = data.task_id || '';
+      state.siwcSingleStage = data.stage || 'authorizing';
+      state.siwcSingleProxyMode = data.proxy_mode || '';
+      state.siwcSingleStatusText = 'SIWC 绑定进行中...';
+      state.siwcSingleStatusErr = false;
+      renderSIWCModalPanel();
+      scheduleSIWCSinglePoll();
+    }).catch(function (err) {
+      state.siwcSingleBusy = false;
+      state.siwcSingleStage = '';
+      state.siwcSingleStatusText = '启动失败: ' + (err && err.message ? err.message : err);
+      state.siwcSingleStatusErr = true;
+      renderSIWCModalPanel();
+    });
+  }
+
+  function scheduleSIWCSinglePoll() {
+    if (!state.siwcSingleBusy || !state.siwcSingleState) return;
+    siwcSinglePollTimer = setTimeout(pollSIWCSingleStatus, 1000);
+  }
+
+  function pollSIWCSingleStatus() {
+    if (!state.siwcSingleBusy || !state.siwcSingleState || !prevFetch) return;
+    var activeState = state.siwcSingleState;
+    prevFetch(apiURL('/v8/management/oauth/status?state=' + encodeURIComponent(activeState)), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (state.siwcSingleState !== activeState) return;
+      if (data.stage) state.siwcSingleStage = data.stage;
+      if (data.proxy_mode) state.siwcSingleProxyMode = data.proxy_mode;
+      if (data.status === 'wait') {
+        renderSIWCModalPanel();
+        scheduleSIWCSinglePoll();
+        return;
+      }
+      stopSIWCSinglePoll();
+      state.siwcSingleBusy = false;
+      if (data.status === 'ok') {
+        state.siwcSingleResult = data;
+        state.siwcSingleForm.password = '';
+        state.siwcSingleForm.mfa_secret = '';
+        state.siwcSingleStatusText = 'SIWC 绑定成功';
+        state.siwcSingleStatusErr = false;
+        loadSIWCTargets();
+      } else {
+        state.siwcSingleStatusText = 'SIWC 绑定失败: ' + (data.error || 'unknown error');
+        state.siwcSingleStatusErr = true;
+      }
+      renderSIWCModalPanel();
+    }).catch(function (err) {
+      if (state.siwcSingleState !== activeState) return;
+      stopSIWCSinglePoll();
+      state.siwcSingleBusy = false;
+      state.siwcSingleStatusText = '状态轮询失败: ' + (err && err.message ? err.message : err);
+      state.siwcSingleStatusErr = true;
+      renderSIWCModalPanel();
+    });
+  }
+
+  function cancelSIWCSingleBind() {
+    if (!state.siwcSingleState || !prevFetch) return;
+    var targetState = state.siwcSingleState;
+    stopSIWCSinglePoll();
+    state.siwcSingleBusy = false;
+    state.siwcSingleState = '';
+    state.siwcSingleStage = '';
+    state.siwcSingleStatusText = '已取消 SIWC 绑定任务';
+    state.siwcSingleStatusErr = false;
+    renderSIWCModalPanel();
+    prevFetch(apiURL('/v8/management/oauth/session?state=' + encodeURIComponent(targetState)), {
+      method: 'DELETE',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).catch(function () {});
+  }
+
+  function resolveSIWCBatchTarget(identifier) {
+    var needle = String(identifier || '').trim().toLowerCase();
+    if (!needle) return null;
+    for (var i = 0; i < state.siwcTargets.length; i++) {
+      var t = state.siwcTargets[i];
+      var name = String(t.name || t.id || '').trim().toLowerCase();
+      if (name && name === needle) return t;
+    }
+    var emailMatches = state.siwcTargets.filter(function (t) {
+      return String(t.email || '').trim().toLowerCase() === needle;
+    });
+    if (emailMatches.length === 1) return emailMatches[0];
+    if (emailMatches.length > 1) return { ambiguous: true, count: emailMatches.length };
+    return null;
+  }
+
+  function parseSIWCBatchText(raw) {
+    var lines = String(raw || '').split(/\r?\n/);
+    var valid = [];
+    var errors = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var trimmed = line.trim();
+      if (!trimmed || trimmed.charAt(0) === '#') continue;
+      var parts;
+      if (line.indexOf('----') !== -1) parts = line.split('----');
+      else if (line.indexOf('\t') !== -1) parts = line.split('\t');
+      else if (line.indexOf('|') !== -1) parts = line.split('|');
+      else if (line.indexOf(',') !== -1) parts = line.split(',');
+      else {
+        errors.push('第 ' + (i + 1) + ' 行缺少分隔符');
+        continue;
+      }
+      var ident = (parts[0] || '').trim();
+      var password = parts[1] !== undefined ? parts[1] : '';
+      var mfa = parts[2] !== undefined ? parts[2].trim() : '';
+      if (!ident || !password) {
+        errors.push('第 ' + (i + 1) + ' 行缺少凭证标识/邮箱或密码');
+        continue;
+      }
+      var matched = resolveSIWCBatchTarget(ident);
+      if (!matched) {
+        errors.push('第 ' + (i + 1) + ' 行未匹配到现有 Codex 凭证：' + ident);
+        continue;
+      }
+      if (matched.ambiguous) {
+        errors.push('第 ' + (i + 1) + ' 行邮箱匹配到 ' + matched.count + ' 个凭证，请改用凭证文件名：' + ident);
+        continue;
+      }
+      valid.push({
+        id: ++siwcBatchSeq,
+        name: matched.name || matched.id,
+        email: matched.email || (ident.indexOf('@') !== -1 ? ident : ''),
+        password: password,
+        mfa_secret: mfa,
+        status: 'queued',
+        stage: 'queued',
+        state: '',
+        taskId: '',
+        clientId: '',
+        error: ''
+      });
+    }
+    return { valid: valid, errors: errors };
+  }
+
+  function startSIWCBatchBind() {
+    if (!prevFetch || state.siwcBatchRunning) return;
+    var parsed = parseSIWCBatchText(state.siwcBatchText);
+    if (parsed.valid.length === 0) {
+      state.siwcBatchItems = [];
+      renderSIWCModalPanel();
+      return;
+    }
+    state.siwcBatchItems = parsed.valid;
+    state.siwcBatchRunning = true;
+    state.siwcBatchStopped = false;
+    renderSIWCModalPanel();
+    pumpSIWCBatchQueue();
+  }
+
+  function retryFailedSIWCBatchItems() {
+    if (state.siwcBatchRunning) return;
+    var failed = state.siwcBatchItems.filter(function (it) {
+      return (it.status === 'error' || it.status === 'canceled') && it.password;
+    });
+    if (failed.length === 0) return;
+    failed.forEach(function (it) {
+      it.status = 'queued';
+      it.stage = 'queued';
+      it.state = '';
+      it.taskId = '';
+      it.error = '';
+    });
+    state.siwcBatchRunning = true;
+    state.siwcBatchStopped = false;
+    renderSIWCModalPanel();
+    pumpSIWCBatchQueue();
+  }
+
+  function pumpSIWCBatchQueue() {
+    if (!state.siwcBatchRunning || state.siwcBatchStopped) {
+      checkSIWCBatchDone();
+      return;
+    }
+    var limit = Math.max(1, Math.min(16, Number(state.siwcBatchConcurrency) || 3));
+    var runningCount = 0;
+    for (var i = 0; i < state.siwcBatchItems.length; i++) {
+      if (state.siwcBatchItems[i].status === 'running') runningCount++;
+    }
+    for (var j = 0; j < state.siwcBatchItems.length && runningCount < limit; j++) {
+      var item = state.siwcBatchItems[j];
+      if (item.status === 'queued') {
+        runningCount++;
+        runSIWCBatchItem(item);
+      }
+    }
+    checkSIWCBatchDone();
+  }
+
+  function checkSIWCBatchDone() {
+    var hasActive = state.siwcBatchItems.some(function (it) {
+      return it.status === 'running' || (!state.siwcBatchStopped && it.status === 'queued');
+    });
+    if (!hasActive && state.siwcBatchRunning) {
+      state.siwcBatchRunning = false;
+      loadSIWCTargets();
+      renderSIWCModalPanel();
+    }
+  }
+
+  function runSIWCBatchItem(item) {
+    item.status = 'running';
+    item.stage = 'submitting';
+    item.error = '';
+    renderSIWCModalPanel();
+
+    var loginProxy = getOAuthPageLoginProxy();
+    var payload = {
+      name: item.name,
+      email: item.email || '',
+      password: item.password,
+      mfa_secret: item.mfa_secret || '',
+      agent_name: state.siwcBatchAgentName.trim()
+    };
+    if (loginProxy) {
+      payload.proxy_url = loginProxy;
+    }
+
+    prevFetch(apiURL('/v8/management/oauth/codex-auth-service/siwc-bind'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      if (state.siwcBatchStopped) {
+        item.status = 'canceled';
+        item.stage = '';
+        if (data && data.state) {
+          prevFetch(apiURL('/v8/management/oauth/session?state=' + encodeURIComponent(data.state)), {
+            method: 'DELETE',
+            headers: authHeaders({ 'Accept': 'application/json' })
+          }).catch(function () {});
+        }
+        renderSIWCModalPanel();
+        pumpSIWCBatchQueue();
+        return;
+      }
+      item.state = data.state || '';
+      item.taskId = data.task_id || '';
+      item.stage = data.stage || 'authorizing';
+      renderSIWCModalPanel();
+      siwcBatchPollTimers[item.id] = setTimeout(function () { pollSIWCBatchItem(item); }, 1000);
+    }).catch(function (err) {
+      item.status = 'error';
+      item.stage = '';
+      item.error = err && err.message ? err.message : String(err);
+      renderSIWCModalPanel();
+      pumpSIWCBatchQueue();
+    });
+  }
+
+  function pollSIWCBatchItem(item) {
+    delete siwcBatchPollTimers[item.id];
+    if (state.siwcBatchStopped || item.status !== 'running' || !item.state || !prevFetch) return;
+    var activeState = item.state;
+    prevFetch(apiURL('/v8/management/oauth/status?state=' + encodeURIComponent(activeState)), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (item.state !== activeState || item.status !== 'running') return;
+      if (data.stage) item.stage = data.stage;
+      if (data.status === 'wait') {
+        renderSIWCModalPanel();
+        siwcBatchPollTimers[item.id] = setTimeout(function () { pollSIWCBatchItem(item); }, 1000);
+        return;
+      }
+      if (data.status === 'ok') {
+        item.status = 'ok';
+        item.stage = '';
+        item.clientId = data.siwc_client_id || '';
+        item.password = '';
+        item.mfa_secret = '';
+      } else {
+        item.status = 'error';
+        item.stage = '';
+        item.error = data.error || 'unknown error';
+      }
+      renderSIWCModalPanel();
+      pumpSIWCBatchQueue();
+    }).catch(function (err) {
+      if (item.state !== activeState || item.status !== 'running') return;
+      item.status = 'error';
+      item.stage = '';
+      item.error = '轮询失败: ' + (err && err.message ? err.message : err);
+      renderSIWCModalPanel();
+      pumpSIWCBatchQueue();
+    });
+  }
+
+  function stopSIWCBatchBind() {
+    state.siwcBatchStopped = true;
+    Object.keys(siwcBatchPollTimers).forEach(function (k) {
+      clearTimeout(siwcBatchPollTimers[k]);
+      delete siwcBatchPollTimers[k];
+    });
+    state.siwcBatchItems.forEach(function (item) {
+      if (item.status === 'queued') {
+        item.status = 'canceled';
+        item.stage = '';
+      } else if (item.status === 'running') {
+        var st = item.state;
+        item.status = 'canceled';
+        item.stage = '';
+        if (st && prevFetch) {
+          prevFetch(apiURL('/v8/management/oauth/session?state=' + encodeURIComponent(st)), {
+            method: 'DELETE',
+            headers: authHeaders({ 'Accept': 'application/json' })
+          }).catch(function () {});
+        }
+      }
+    });
+    state.siwcBatchRunning = false;
+    renderSIWCModalPanel();
+  }
+
+  function ensureSIWCModalMounted() {
+    var dialog = findOpenSIWCBindDialog();
+    if (!dialog) return;
+    ensureStyles();
+
+    var nativeView = dialog.querySelector('[class*="OAuthFlowDialog-module__view___"]');
+    if (!nativeView || !nativeView.parentElement) return;
+    var modalBody = nativeView.parentElement;
+
+    var needsRender = false;
+    var switcher = modalBody.querySelector('[data-cpa-cas-siwc-switcher="1"]');
+    if (!switcher) {
+      switcher = document.createElement('div');
+      switcher.className = 'cpa-cas-seg';
+      switcher.setAttribute('data-cpa-cas-siwc-switcher', '1');
+      modalBody.insertBefore(switcher, nativeView);
+      needsRender = true;
+    }
+
+    var autoHost = modalBody.querySelector('[data-cpa-cas-siwc-panel="1"]');
+    if (!autoHost) {
+      autoHost = document.createElement('div');
+      autoHost.setAttribute('data-cpa-cas-siwc-panel', '1');
+      modalBody.appendChild(autoHost);
+      needsRender = true;
+      if (state.authValue && !state.configLoaded && !state.loadingConfig) loadConfig();
+      if (state.authValue && !state.siwcTargetsLoaded && !state.siwcTargetsLoading) loadSIWCTargets();
+    }
+
+    applySIWCModalVisibility(dialog, nativeView, autoHost);
+    if (needsRender) {
+      renderSIWCModalSwitcher(switcher, dialog, nativeView, autoHost);
+      if (state.siwcModalMode === 'auto') {
+        renderSIWCModalPanelInto(autoHost);
+      }
+    }
+  }
+
+  function applySIWCModalVisibility(dialog, nativeView, autoHost) {
+    var footer = dialog.querySelector('.modal-footer');
+    var isAuto = state.siwcModalMode === 'auto';
+    if (nativeView) nativeView.style.display = isAuto ? 'none' : '';
+    if (footer) footer.style.display = isAuto ? 'none' : '';
+    if (autoHost) autoHost.style.display = isAuto ? '' : 'none';
+  }
+
+  function renderSIWCModalSwitcher(switcher, dialog, nativeView, autoHost) {
+    switcher.innerHTML = '';
+    [
+      { id: 'browser', label: '浏览器绑定' },
+      { id: 'auto', label: '自动绑定 (Auth Service)' }
+    ].forEach(function (tab) {
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'cpa-cas-seg-btn' + (state.siwcModalMode === tab.id ? ' active' : '');
+      btn.setAttribute('data-cpa-cas-siwc-mode', tab.id);
+      btn.textContent = tab.label;
+      btn.addEventListener('click', function () {
+        state.siwcModalMode = tab.id;
+        applySIWCModalVisibility(dialog, nativeView, autoHost);
+        renderSIWCModalSwitcher(switcher, dialog, nativeView, autoHost);
+        if (state.siwcModalMode === 'auto') {
+          if (state.authValue && !state.configLoaded && !state.loadingConfig) loadConfig();
+          if (state.authValue && !state.siwcTargetsLoading) loadSIWCTargets();
+          renderSIWCModalPanelInto(autoHost);
+        }
+      });
+      switcher.appendChild(btn);
+    });
+  }
+
+  function renderSIWCModalPanel() {
+    var dialog = findOpenSIWCBindDialog();
+    if (!dialog) return;
+    var autoHost = dialog.querySelector('[data-cpa-cas-siwc-panel="1"]');
+    if (!autoHost) return;
+    if (state.siwcModalMode === 'auto') {
+      renderSIWCModalPanelInto(autoHost);
+    }
+  }
+
+  function buildSIWCProxyNote() {
+    var loginProxy = getOAuthPageLoginProxy();
+    var note = document.createElement('div');
+    note.className = 'cpa-cas-proxy-note';
+    if (loginProxy) {
+      var lbl = document.createElement('span');
+      lbl.textContent = '使用 OAuth 登录代理：';
+      var code = document.createElement('code');
+      code.className = 'cpa-cas-code';
+      code.textContent = loginProxy;
+      note.appendChild(lbl);
+      note.appendChild(code);
+    } else {
+      note.textContent = '未填写登录代理：按 凭证绑定代理 → 全局 proxy-url → 直连 (proxy: null) 顺序回退。';
+    }
+    return note;
+  }
+
+  function renderSIWCModalPanelInto(host) {
+    host.innerHTML = '';
+    var stack = document.createElement('div');
+    stack.className = 'cpa-cas-stack';
+
+    var topbar = document.createElement('div');
+    topbar.className = 'cpa-cas-topbar';
+    var subtabs = document.createElement('div');
+    subtabs.className = 'cpa-cas-subtabs';
+    [
+      { id: 'single', label: '单个凭证' },
+      { id: 'batch', label: '批量绑定' }
+    ].forEach(function (t) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'cpa-cas-subtab' + (state.siwcSubTab === t.id ? ' active' : '');
+      b.textContent = t.label;
+      b.addEventListener('click', function () {
+        state.siwcSubTab = t.id;
+        renderSIWCModalPanelInto(host);
+      });
+      subtabs.appendChild(b);
+    });
+    topbar.appendChild(subtabs);
+
+    var cfgToggle = document.createElement('button');
+    cfgToggle.type = 'button';
+    cfgToggle.className = 'cpa-cas-link-btn';
+    cfgToggle.textContent = state.siwcShowInlineConfig ? '收起服务配置' : (state.configured ? '服务配置' : '配置服务');
+    cfgToggle.addEventListener('click', function () {
+      state.siwcShowInlineConfig = !state.siwcShowInlineConfig;
+      renderSIWCModalPanelInto(host);
+    });
+    topbar.appendChild(cfgToggle);
+    stack.appendChild(topbar);
+
+    if (state.configLoaded && !state.configured) {
+      var warn = document.createElement('div');
+      warn.className = 'cpa-cas-banner warn';
+      warn.appendChild(document.createTextNode('尚未完成 codex-auth-service 配置。'));
+      if (!state.siwcShowInlineConfig) {
+        var openCfgBtn = document.createElement('button');
+        openCfgBtn.type = 'button';
+        openCfgBtn.className = 'cpa-cas-link-btn';
+        openCfgBtn.style.marginLeft = '6px';
+        openCfgBtn.textContent = '立即展开配置';
+        openCfgBtn.addEventListener('click', function () {
+          state.siwcShowInlineConfig = true;
+          renderSIWCModalPanelInto(host);
+        });
+        warn.appendChild(openCfgBtn);
+      }
+      stack.appendChild(warn);
+    }
+
+    if (state.siwcShowInlineConfig) {
+      var inlineCfg = document.createElement('div');
+      inlineCfg.className = 'cpa-cas-cfg-inline';
+      inlineCfg.appendChild(buildConfigFormContent());
+      stack.appendChild(inlineCfg);
+    }
+
+    stack.appendChild(buildSIWCProxyNote());
+
+    if (state.siwcSubTab === 'batch') {
+      renderSIWCBatchPane(stack);
+    } else {
+      renderSIWCSinglePane(stack);
+    }
+
+    host.appendChild(stack);
+  }
+
+  function renderSIWCSinglePane(stack) {
+    var targetWrap = document.createElement('div');
+    targetWrap.className = 'cpa-cas-field';
+    var targetLbl = document.createElement('label');
+    targetLbl.className = 'cpa-cas-label';
+    targetLbl.textContent = '目标 Codex 凭证';
+    var sel = document.createElement('select');
+    sel.className = 'cpa-cas-select';
+    sel.disabled = state.siwcSingleBusy || state.siwcTargetsLoading;
+    if (state.siwcTargets.length === 0) {
+      var emptyOpt = document.createElement('option');
+      emptyOpt.value = '';
+      emptyOpt.textContent = state.siwcTargetsLoading ? '加载 Codex 凭证中...' : '暂无可绑定 SIWC 的 Codex 凭证';
+      sel.appendChild(emptyOpt);
+    } else {
+      state.siwcTargets.forEach(function (t) {
+        var name = t.name || t.id || '';
+        var o = document.createElement('option');
+        o.value = name;
+        var stLabel = t.siwc_bound ? (t.use_siwc ? '已启用' : '已绑定') : '未绑定';
+        o.textContent = (t.email ? t.email + ' · ' : '') + name + ' [' + stLabel + ']';
+        if (state.siwcSingleForm.name === name) o.selected = true;
+        sel.appendChild(o);
+      });
+    }
+    sel.addEventListener('change', function (e) {
+      state.siwcSingleForm.name = e.target.value;
+      var found = state.siwcTargets.find(function (x) { return (x.name || x.id) === e.target.value; });
+      if (found && found.email) {
+        state.siwcSingleForm.email = found.email;
+      }
+      renderSIWCModalPanel();
+    });
+    targetWrap.appendChild(targetLbl);
+    targetWrap.appendChild(sel);
+    stack.appendChild(targetWrap);
+
+    var gridCred = document.createElement('div');
+    gridCred.className = 'cpa-cas-grid2';
+
+    var emailWrap = document.createElement('div');
+    emailWrap.className = 'cpa-cas-field';
+    var emailLbl = document.createElement('label');
+    emailLbl.className = 'cpa-cas-label';
+    emailLbl.textContent = '账号邮箱（默认取自凭证）';
+    var emailIn = document.createElement('input');
+    emailIn.type = 'email';
+    emailIn.className = 'cpa-cas-input';
+    emailIn.placeholder = '留空自动使用凭证邮箱';
+    emailIn.value = state.siwcSingleForm.email;
+    emailIn.disabled = state.siwcSingleBusy;
+    emailIn.addEventListener('input', function (e) { state.siwcSingleForm.email = e.target.value; });
+    emailWrap.appendChild(emailLbl);
+    emailWrap.appendChild(emailIn);
+
+    var pwdWrap = document.createElement('div');
+    pwdWrap.className = 'cpa-cas-field';
+    var pwdLbl = document.createElement('label');
+    pwdLbl.className = 'cpa-cas-label';
+    pwdLbl.textContent = '账号密码';
+    var pwdIn = document.createElement('input');
+    pwdIn.type = 'password';
+    pwdIn.autocomplete = 'off';
+    pwdIn.className = 'cpa-cas-input';
+    pwdIn.placeholder = '登录密码（不缓存）';
+    pwdIn.value = state.siwcSingleForm.password;
+    pwdIn.disabled = state.siwcSingleBusy;
+    pwdIn.addEventListener('input', function (e) { state.siwcSingleForm.password = e.target.value; });
+    pwdWrap.appendChild(pwdLbl);
+    pwdWrap.appendChild(pwdIn);
+
+    gridCred.appendChild(emailWrap);
+    gridCred.appendChild(pwdWrap);
+    stack.appendChild(gridCred);
+
+    var gridOpt = document.createElement('div');
+    gridOpt.className = 'cpa-cas-grid2';
+
+    var mfaWrap = document.createElement('div');
+    mfaWrap.className = 'cpa-cas-field';
+    var mfaLbl = document.createElement('label');
+    mfaLbl.className = 'cpa-cas-label';
+    mfaLbl.textContent = 'TOTP 密钥（可选）';
+    var mfaIn = document.createElement('input');
+    mfaIn.type = 'password';
+    mfaIn.autocomplete = 'off';
+    mfaIn.className = 'cpa-cas-input';
+    mfaIn.placeholder = 'Base32 2FA 密钥';
+    mfaIn.value = state.siwcSingleForm.mfa_secret;
+    mfaIn.disabled = state.siwcSingleBusy;
+    mfaIn.addEventListener('input', function (e) { state.siwcSingleForm.mfa_secret = e.target.value; });
+    mfaWrap.appendChild(mfaLbl);
+    mfaWrap.appendChild(mfaIn);
+
+    var agentWrap = document.createElement('div');
+    agentWrap.className = 'cpa-cas-field';
+    var agentLbl = document.createElement('label');
+    agentLbl.className = 'cpa-cas-label';
+    agentLbl.textContent = 'Agent 名称（可选）';
+    var agentIn = document.createElement('input');
+    agentIn.type = 'text';
+    agentIn.className = 'cpa-cas-input';
+    agentIn.placeholder = '留空默认 CLIProxyAPI';
+    agentIn.value = state.siwcSingleForm.agent_name;
+    agentIn.disabled = state.siwcSingleBusy;
+    agentIn.addEventListener('input', function (e) { state.siwcSingleForm.agent_name = e.target.value; });
+    agentWrap.appendChild(agentLbl);
+    agentWrap.appendChild(agentIn);
+
+    gridOpt.appendChild(mfaWrap);
+    gridOpt.appendChild(agentWrap);
+    stack.appendChild(gridOpt);
+
+    if (state.siwcSingleBusy) {
+      var prog = document.createElement('div');
+      prog.className = 'cpa-cas-banner';
+      var stTitle = document.createElement('strong');
+      stTitle.textContent = '当前阶段：';
+      prog.appendChild(stTitle);
+      prog.appendChild(document.createTextNode(STAGE_LABELS[state.siwcSingleStage] || state.siwcSingleStage || '处理中'));
+      if (state.siwcSingleProxyMode) {
+        var pm = document.createElement('div');
+        pm.className = 'cpa-cas-code';
+        pm.textContent = '出口模式: ' + (PROXY_MODE_LABELS[state.siwcSingleProxyMode] || state.siwcSingleProxyMode);
+        prog.appendChild(pm);
+      }
+      stack.appendChild(prog);
+    }
+
+    if (state.siwcSingleResult) {
+      var r = state.siwcSingleResult;
+      var okBox = document.createElement('div');
+      okBox.className = 'cpa-cas-banner ok';
+      var okTitle = document.createElement('strong');
+      okTitle.textContent = 'SIWC 绑定成功并已启用';
+      okBox.appendChild(okTitle);
+      if (r.auth_id) {
+        var fDiv = document.createElement('div');
+        fDiv.className = 'cpa-cas-code';
+        fDiv.textContent = '凭证: ' + r.auth_id;
+        okBox.appendChild(fDiv);
+      }
+      if (r.siwc_client_id) {
+        var cDiv = document.createElement('div');
+        cDiv.className = 'cpa-cas-code';
+        cDiv.textContent = 'client_id: ' + r.siwc_client_id;
+        okBox.appendChild(cDiv);
+      }
+      stack.appendChild(okBox);
+    } else if (state.siwcSingleStatusText && state.siwcSingleStatusErr) {
+      var errBox = document.createElement('div');
+      errBox.className = 'cpa-cas-banner err';
+      errBox.textContent = state.siwcSingleStatusText;
+      stack.appendChild(errBox);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'cpa-cas-actions';
+    if (state.siwcSingleBusy) {
+      var cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.className = 'cpa-cas-btn danger';
+      cancelBtn.textContent = '取消绑定任务';
+      cancelBtn.addEventListener('click', cancelSIWCSingleBind);
+      actions.appendChild(cancelBtn);
+    } else {
+      var startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'cpa-cas-btn primary';
+      startBtn.disabled = !state.configured || !state.siwcSingleForm.name;
+      startBtn.textContent = '开始自动绑定 SIWC';
+      startBtn.addEventListener('click', startSIWCSingleBind);
+      actions.appendChild(startBtn);
+      if (state.siwcSingleResult) {
+        var viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'cpa-cas-btn';
+        viewBtn.textContent = '查看凭证';
+        viewBtn.addEventListener('click', function () { navigateTo('/auth-files'); });
+        actions.appendChild(viewBtn);
+      }
+    }
+    stack.appendChild(actions);
+  }
+
+  function renderSIWCBatchPane(stack) {
+    var parsed = parseSIWCBatchText(state.siwcBatchText);
+
+    var textWrap = document.createElement('div');
+    textWrap.className = 'cpa-cas-field';
+    var lbl = document.createElement('label');
+    lbl.className = 'cpa-cas-label';
+    lbl.textContent = '批量绑定列表（邮箱或凭证文件名----密码----TOTP密钥(可选)）';
+    var ta = document.createElement('textarea');
+    ta.className = 'cpa-cas-textarea';
+    ta.autocomplete = 'off';
+    ta.spellcheck = false;
+    ta.disabled = state.siwcBatchRunning;
+    ta.placeholder = 'alice@example.com----password\ncodex-xxxx-bob@example.com-team.json----password----BASE32TOTPSECRET';
+    ta.value = state.siwcBatchText;
+    ta.addEventListener('input', function (e) {
+      state.siwcBatchText = e.target.value;
+      var infoEl = stack.querySelector('[data-cpa-cas-siwc-batch-info="1"]');
+      if (infoEl) {
+        var p = parseSIWCBatchText(state.siwcBatchText);
+        infoEl.textContent = '已匹配 ' + p.valid.length + ' 个现有 Codex 凭证' + (p.errors.length ? ' · ' + p.errors.length + ' 行错误：' + p.errors[0] : '');
+      }
+    });
+    var parseInfo = document.createElement('div');
+    parseInfo.className = 'cpa-cas-hint';
+    parseInfo.setAttribute('data-cpa-cas-siwc-batch-info', '1');
+    parseInfo.textContent = '已匹配 ' + parsed.valid.length + ' 个现有 Codex 凭证' + (parsed.errors.length ? ' · ' + parsed.errors.length + ' 行错误：' + parsed.errors[0] : '');
+    textWrap.appendChild(lbl);
+    textWrap.appendChild(ta);
+    textWrap.appendChild(parseInfo);
+    stack.appendChild(textWrap);
+
+    var gridOpts = document.createElement('div');
+    gridOpts.className = 'cpa-cas-grid2';
+
+    var concWrap = document.createElement('div');
+    concWrap.className = 'cpa-cas-field';
+    var concLbl = document.createElement('label');
+    concLbl.className = 'cpa-cas-label';
+    concLbl.textContent = '最大并发数（1–16）';
+    var concIn = document.createElement('input');
+    concIn.type = 'number';
+    concIn.min = '1';
+    concIn.max = '16';
+    concIn.className = 'cpa-cas-input';
+    concIn.value = String(state.siwcBatchConcurrency);
+    concIn.disabled = state.siwcBatchRunning;
+    concIn.addEventListener('change', function (e) {
+      var v = parseInt(e.target.value, 10);
+      state.siwcBatchConcurrency = isNaN(v) ? 3 : Math.max(1, Math.min(16, v));
+      e.target.value = String(state.siwcBatchConcurrency);
+    });
+    concWrap.appendChild(concLbl);
+    concWrap.appendChild(concIn);
+
+    var agentWrap = document.createElement('div');
+    agentWrap.className = 'cpa-cas-field';
+    var agentLbl = document.createElement('label');
+    agentLbl.className = 'cpa-cas-label';
+    agentLbl.textContent = 'Agent 名称（可选）';
+    var agentIn = document.createElement('input');
+    agentIn.type = 'text';
+    agentIn.className = 'cpa-cas-input';
+    agentIn.placeholder = '留空默认 CLIProxyAPI';
+    agentIn.value = state.siwcBatchAgentName;
+    agentIn.disabled = state.siwcBatchRunning;
+    agentIn.addEventListener('input', function (e) { state.siwcBatchAgentName = e.target.value; });
+    agentWrap.appendChild(agentLbl);
+    agentWrap.appendChild(agentIn);
+
+    gridOpts.appendChild(concWrap);
+    gridOpts.appendChild(agentWrap);
+    stack.appendChild(gridOpts);
+
+    if (state.siwcBatchItems.length > 0) {
+      var okN = 0, runN = 0, waitN = 0, errN = 0;
+      state.siwcBatchItems.forEach(function (it) {
+        if (it.status === 'ok') okN++;
+        else if (it.status === 'running') runN++;
+        else if (it.status === 'queued') waitN++;
+        else errN++;
+      });
+      var summary = document.createElement('div');
+      summary.className = 'cpa-cas-batch-summary';
+      summary.textContent = '总计 ' + state.siwcBatchItems.length + ' · 成功 ' + okN + ' · 进行中 ' + runN + ' · 排队 ' + waitN + ' · 失败/取消 ' + errN;
+      stack.appendChild(summary);
+
+      var list = document.createElement('div');
+      list.className = 'cpa-cas-batch-list';
+      state.siwcBatchItems.forEach(function (it) {
+        var row = document.createElement('div');
+        row.className = 'cpa-cas-batch-item';
+        var em = document.createElement('span');
+        em.className = 'cpa-cas-batch-email';
+        em.title = it.name;
+        em.textContent = it.email || it.name;
+
+        var st = document.createElement('span');
+        var cls = 'cpa-cas-batch-status';
+        var txt = '';
+        if (it.status === 'ok') {
+          cls += ' ok';
+          txt = 'SIWC 已绑定';
+        } else if (it.status === 'running') {
+          cls += ' run';
+          txt = STAGE_LABELS[it.stage] || it.stage || '进行中';
+        } else if (it.status === 'queued') {
+          txt = '排队中';
+        } else if (it.status === 'canceled') {
+          cls += ' err';
+          txt = '已取消';
+        } else {
+          cls += ' err';
+          txt = it.error || '失败';
+        }
+        st.className = cls;
+        st.title = txt;
+        st.textContent = txt;
+
+        row.appendChild(em);
+        row.appendChild(st);
+        list.appendChild(row);
+      });
+      stack.appendChild(list);
+    }
+
+    var actions = document.createElement('div');
+    actions.className = 'cpa-cas-actions';
+    if (state.siwcBatchRunning) {
+      var stopBtn = document.createElement('button');
+      stopBtn.type = 'button';
+      stopBtn.className = 'cpa-cas-btn danger';
+      stopBtn.textContent = '停止全部任务';
+      stopBtn.addEventListener('click', stopSIWCBatchBind);
+      actions.appendChild(stopBtn);
+    } else {
+      var startBtn = document.createElement('button');
+      startBtn.type = 'button';
+      startBtn.className = 'cpa-cas-btn primary';
+      startBtn.disabled = !state.configured;
+      startBtn.textContent = '开始批量绑定 SIWC';
+      startBtn.addEventListener('click', startSIWCBatchBind);
+      actions.appendChild(startBtn);
+
+      var hasRetryable = state.siwcBatchItems.some(function (it) {
+        return (it.status === 'error' || it.status === 'canceled') && Boolean(it.password);
+      });
+      if (hasRetryable) {
+        var retryBtn = document.createElement('button');
+        retryBtn.type = 'button';
+        retryBtn.className = 'cpa-cas-btn';
+        retryBtn.textContent = '重试失败项';
+        retryBtn.addEventListener('click', retryFailedSIWCBatchItems);
+        actions.appendChild(retryBtn);
+      }
+      var hasSucceeded = state.siwcBatchItems.some(function (it) { return it.status === 'ok'; });
+      if (hasSucceeded) {
+        var viewBtn = document.createElement('button');
+        viewBtn.type = 'button';
+        viewBtn.className = 'cpa-cas-btn';
+        viewBtn.textContent = '查看凭证';
+        viewBtn.addEventListener('click', function () { navigateTo('/auth-files'); });
+        actions.appendChild(viewBtn);
+      }
+    }
+    stack.appendChild(actions);
+  }
+
+  function renderAll() {
+    renderConfigSection();
+    renderModalPanel();
+    renderSIWCModalPanel();
+  }
+
+  function syncDOM() {
+    if (!document.body) return;
+    ensureConfigSectionMounted();
+    ensureCodexModalMounted();
+    ensureSIWCModalMounted();
+  }
+
+  var rafScheduled = false;
+  function scheduleSync() {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    var run = function () {
+      rafScheduled = false;
+      syncDOM();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 16);
+    }
+  }
+
+  function startObserver() {
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
+      return;
+    }
+    syncDOM();
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(scheduleSync).observe(document.body, { childList: true, subtree: true });
+    }
+  }
+
+  startObserver();
+})();
+</script>`
+
+// injectManagementCodexAuthServiceControls injects the Codex Auth Service controls
+// into /config (Codex visual settings section) and /oauth (unified inside the native Codex OAuth modal)
+// right after <head> so XHR/fetch auth hooks install before app scripts run.
+func injectManagementCodexAuthServiceControls(html []byte) []byte {
+	if len(html) == 0 || bytes.Contains(html, []byte(managementCodexAuthServiceUIScriptMarker)) {
+		return html
+	}
+	lower := strings.ToLower(string(html))
+	if headIdx := strings.Index(lower, "<head>"); headIdx >= 0 {
+		insertAt := headIdx + len("<head>")
+		out := make([]byte, 0, len(html)+len(managementCodexAuthServiceUIScript)+2)
+		out = append(out, html[:insertAt]...)
+		out = append(out, '\n')
+		out = append(out, managementCodexAuthServiceUIScript...)
+		out = append(out, '\n')
+		out = append(out, html[insertAt:]...)
+		return out
+	}
+	if bodyIdx := strings.LastIndex(lower, "</body>"); bodyIdx >= 0 {
+		out := make([]byte, 0, len(html)+len(managementCodexAuthServiceUIScript)+1)
+		out = append(out, html[:bodyIdx]...)
+		out = append(out, managementCodexAuthServiceUIScript...)
+		out = append(out, '\n')
+		out = append(out, html[bodyIdx:]...)
+		return out
+	}
+	out := make([]byte, 0, len(html)+len(managementCodexAuthServiceUIScript)+1)
+	out = append(out, html...)
+	out = append(out, '\n')
+	out = append(out, managementCodexAuthServiceUIScript...)
+	return out
+}

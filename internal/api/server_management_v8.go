@@ -72,6 +72,11 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/credentials/siwc/status", s.mgmt.GetSIWCStatus)
 	v8.GET("/oauth/status", s.mgmt.GetAuthStatus)
 	v8.DELETE("/oauth/session", s.mgmt.CancelAuthSession)
+	v8.GET("/oauth/codex-auth-service/config", s.mgmt.GetCodexAuthServiceConfig)
+	v8.PUT("/oauth/codex-auth-service/config", s.mgmt.PutCodexAuthServiceConfig)
+	v8.POST("/oauth/codex-auth-service/health", s.mgmt.CheckCodexAuthServiceHealth)
+	v8.POST("/oauth/codex-auth-service/login", s.mgmt.StartCodexAuthServiceLogin)
+	v8.POST("/oauth/codex-auth-service/siwc-bind", s.mgmt.StartCodexAuthServiceSIWCBind)
 
 	v8.GET("/plugins", s.mgmt.ListPlugins)
 	v8.DELETE("/plugins/:id", s.mgmt.DeletePlugin)

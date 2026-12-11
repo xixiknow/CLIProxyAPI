@@ -12,7 +12,24 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
   if (window.__cpaCodexSIWCUILoaded) return;
   window.__cpaCodexSIWCUILoaded = true;
 
-  var STORAGE_KEY_OPEN = 'cpa_codex_siwc_panel_open';
+  var MARKER_ATTR = 'data-cpa-siwc-field';
+  var ITEMS = [
+    {
+      field: 'allow-siwc-for-codex-clients',
+      prop: 'allowCodexClients',
+      id: 'cfg-field-codexAllowSIWCForCodexClients',
+      title: '允许 Codex 客户端走 SIWC',
+      desc: '开启后 Codex CLI / TUI / Desktop / ACP 请求也会走 SIWC（图片接口除外）。对应配置：oauth.providers.codex.allow-siwc-for-codex-clients。'
+    },
+    {
+      field: 'estimate-siwc-cache-write-tokens',
+      prop: 'estimateCacheWrite',
+      id: 'cfg-field-codexEstimateSIWCCacheWriteTokens',
+      title: 'SIWC 估算写缓存 Token',
+      desc: '上游返回 0 时按 prompt_cache_key 估算 cache_write_tokens。对应配置：oauth.providers.codex.estimate-siwc-cache-write-tokens。'
+    }
+  ];
+
   var state = {
     apiBase: '',
     authHeader: '',
@@ -22,14 +39,8 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
     saving: {},
     allowCodexClients: false,
     estimateCacheWrite: false,
-    statusText: '',
-    statusError: false,
-    open: false
+    statusByField: {}
   };
-
-  try {
-    state.open = localStorage.getItem(STORAGE_KEY_OPEN) === '1';
-  } catch (e) {}
 
   function extractBaseFromURL(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -52,13 +63,12 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
     state.apiBase = base;
     state.authHeader = headerName;
     state.authValue = headerValue;
-    ensureMounted();
     if (changed || !state.loaded) {
       loadConfig();
     }
+    scheduleMount();
   }
 
-  // Intercept XMLHttpRequest (used by Axios in Management Center)
   var origOpen = XMLHttpRequest.prototype.open;
   var origSetHeader = XMLHttpRequest.prototype.setRequestHeader;
   XMLHttpRequest.prototype.open = function (method, url) {
@@ -74,7 +84,6 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
     return origSetHeader.apply(this, arguments);
   };
 
-  // Intercept fetch as well
   var nativeFetch = typeof window.fetch === 'function' ? window.fetch.bind(window) : null;
   if (nativeFetch) {
     window.fetch = function (input, init) {
@@ -116,100 +125,23 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
     return h;
   }
 
-  function isDarkTheme() {
-    var root = document.documentElement;
-    var body = document.body;
-    var attr = (root && (root.getAttribute('data-theme') || root.getAttribute('data-color-scheme'))) || '';
-    if (attr) return attr.toLowerCase().indexOf('dark') !== -1;
-    if (root && root.classList && root.classList.contains('dark')) return true;
-    if (body && body.classList && body.classList.contains('dark')) return true;
-    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) return true;
-    return false;
-  }
-
-  var rootEl = null;
   var styleEl = null;
-
   function ensureStyles() {
-    if (styleEl) return;
+    if (styleEl || !document.head) return;
     styleEl = document.createElement('style');
     styleEl.id = 'cpa-codex-siwc-ui-style';
     styleEl.textContent = [
-      '#cpa-siwc-root{position:fixed;right:20px;bottom:20px;z-index:9999;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;font-size:13px;}',
-      '#cpa-siwc-root .siwc-fab{display:inline-flex;align-items:center;gap:8px;padding:8px 14px;border-radius:999px;border:1px solid var(--siwc-border);background:var(--siwc-bg);color:var(--siwc-fg);box-shadow:0 6px 20px rgba(0,0,0,.16);cursor:pointer;font-weight:600;transition:transform .12s ease,box-shadow .12s ease;}',
-      '#cpa-siwc-root .siwc-fab:hover{transform:translateY(-1px);box-shadow:0 8px 24px rgba(0,0,0,.22);}',
-      '#cpa-siwc-root .siwc-dot{width:8px;height:8px;border-radius:50%;background:#9ca3af;}',
-      '#cpa-siwc-root .siwc-dot.on{background:#10b981;box-shadow:0 0 0 3px rgba(16,185,129,.22);}',
-      '#cpa-siwc-root .siwc-card{width:340px;max-width:calc(100vw - 32px);border-radius:12px;border:1px solid var(--siwc-border);background:var(--siwc-bg);color:var(--siwc-fg);box-shadow:0 12px 32px rgba(0,0,0,.24);overflow:hidden;}',
-      '#cpa-siwc-root .siwc-hdr{display:flex;align-items:center;justify-content:space-between;padding:12px 14px;border-bottom:1px solid var(--siwc-border);font-weight:600;font-size:14px;}',
-      '#cpa-siwc-root .siwc-hdr-actions{display:flex;align-items:center;gap:6px;}',
-      '#cpa-siwc-root .siwc-icon-btn{border:none;background:transparent;color:var(--siwc-muted);cursor:pointer;padding:2px 6px;border-radius:6px;font-size:14px;line-height:1;}',
-      '#cpa-siwc-root .siwc-icon-btn:hover{background:var(--siwc-hover);color:var(--siwc-fg);}',
-      '#cpa-siwc-root .siwc-body{padding:12px 14px;display:flex;flex-direction:column;gap:12px;}',
-      '#cpa-siwc-root .siwc-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;}',
-      '#cpa-siwc-root .siwc-meta{flex:1;min-width:0;}',
-      '#cpa-siwc-root .siwc-title{font-weight:600;line-height:1.35;}',
-      '#cpa-siwc-root .siwc-key{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--siwc-muted);margin-top:2px;word-break:break-all;}',
-      '#cpa-siwc-root .siwc-desc{font-size:12px;color:var(--siwc-muted);margin-top:3px;line-height:1.4;}',
-      '#cpa-siwc-root .siwc-switch{position:relative;width:42px;height:24px;flex:0 0 42px;border-radius:999px;border:none;background:#9ca3af;cursor:pointer;transition:background .15s ease;padding:0;margin-top:2px;}',
-      '#cpa-siwc-root .siwc-switch.on{background:#10b981;}',
-      '#cpa-siwc-root .siwc-switch:disabled{opacity:.55;cursor:wait;}',
-      '#cpa-siwc-root .siwc-switch::after{content:"";position:absolute;top:3px;left:3px;width:18px;height:18px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.28);transition:transform .15s ease;}',
-      '#cpa-siwc-root .siwc-switch.on::after{transform:translateX(18px);}',
-      '#cpa-siwc-root .siwc-foot{padding:8px 14px;border-top:1px solid var(--siwc-border);font-size:12px;min-height:18px;color:var(--siwc-muted);display:flex;align-items:center;justify-content:space-between;}',
-      '#cpa-siwc-root .siwc-foot.err{color:#ef4444;}',
-      '#cpa-siwc-root .siwc-foot.ok{color:#10b981;}'
+      '.cpa-siwc-status{margin-top:4px;font-size:12px;color:var(--text-tertiary,#6a6970);}',
+      '.cpa-siwc-status.ok{color:var(--success-color,#1b7d52);}',
+      '.cpa-siwc-status.err{color:var(--error-color,#c43a2c);}'
     ].join('');
     document.head.appendChild(styleEl);
-  }
-
-  function applyThemeVars() {
-    if (!rootEl) return;
-    if (isDarkTheme()) {
-      rootEl.style.setProperty('--siwc-bg', '#18181b');
-      rootEl.style.setProperty('--siwc-fg', '#f4f4f5');
-      rootEl.style.setProperty('--siwc-muted', '#a1a1aa');
-      rootEl.style.setProperty('--siwc-border', '#27272a');
-      rootEl.style.setProperty('--siwc-hover', '#27272a');
-    } else {
-      rootEl.style.setProperty('--siwc-bg', '#ffffff');
-      rootEl.style.setProperty('--siwc-fg', '#18181b');
-      rootEl.style.setProperty('--siwc-muted', '#71717a');
-      rootEl.style.setProperty('--siwc-border', '#e4e4e7');
-      rootEl.style.setProperty('--siwc-hover', '#f4f4f5');
-    }
-  }
-
-  function ensureMounted() {
-    if (!document.body) {
-      document.addEventListener('DOMContentLoaded', ensureMounted, { once: true });
-      return;
-    }
-    ensureStyles();
-    if (!rootEl) {
-      rootEl = document.createElement('div');
-      rootEl.id = 'cpa-siwc-root';
-      document.body.appendChild(rootEl);
-      if (typeof MutationObserver === 'function' && document.documentElement) {
-        new MutationObserver(function () { applyThemeVars(); }).observe(document.documentElement, {
-          attributes: true,
-          attributeFilter: ['class', 'data-theme', 'data-color-scheme']
-        });
-      }
-    }
-    render();
-  }
-
-  function setStatus(msg, isErr) {
-    state.statusText = msg || '';
-    state.statusError = !!isErr;
-    render();
   }
 
   function loadConfig() {
     if (!state.authHeader || !state.authValue || !nativeFetch || state.loading) return;
     state.loading = true;
-    render();
+    syncMountedRows();
     nativeFetch(apiURL('/v8/management/config/oauth/providers/codex'), {
       method: 'GET',
       headers: authHeaders({ 'Accept': 'application/json' })
@@ -217,7 +149,6 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
       if (resp.status === 401 || resp.status === 403) {
         state.loaded = false;
         state.authValue = '';
-        if (rootEl) rootEl.style.display = 'none';
         return null;
       }
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
@@ -228,20 +159,26 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
       state.allowCodexClients = Boolean(data['allow-siwc-for-codex-clients']);
       state.estimateCacheWrite = Boolean(data['estimate-siwc-cache-write-tokens']);
       state.loaded = true;
-      if (rootEl) rootEl.style.display = '';
-      setStatus('已同步配置', false);
+      syncMountedRows();
     }).catch(function (err) {
       state.loading = false;
-      setStatus('读取失败: ' + (err && err.message ? err.message : err), true);
+      ITEMS.forEach(function (item) {
+        state.statusByField[item.field] = {
+          text: '读取失败: ' + (err && err.message ? err.message : err),
+          err: true
+        };
+      });
+      syncMountedRows();
     });
   }
 
-  function toggleSetting(field, stateProp) {
+  function toggleSetting(field, stateProp, nextVal) {
     if (state.saving[field]) return;
-    var nextVal = !state[stateProp];
+    var prevVal = state[stateProp];
     state.saving[field] = true;
     state[stateProp] = nextVal;
-    setStatus('保存中...', false);
+    state.statusByField[field] = { text: '保存中...', err: false };
+    syncMountedRows();
 
     nativeFetch(apiURL('/v8/management/config/oauth/providers/codex/' + field), {
       method: 'PUT',
@@ -259,142 +196,183 @@ const managementSIWCUIScript = `<script id="cpa-codex-siwc-ui">
       return resp.json();
     }).then(function () {
       state.saving[field] = false;
-      setStatus('已保存并生效', false);
+      state.statusByField[field] = { text: '已保存并即时生效', err: false };
+      syncMountedRows();
     }).catch(function (err) {
       state.saving[field] = false;
-      state[stateProp] = !nextVal;
-      setStatus('保存失败: ' + (err && err.message ? err.message : err), true);
+      state[stateProp] = prevVal;
+      state.statusByField[field] = {
+        text: '保存失败: ' + (err && err.message ? err.message : err),
+        err: true
+      };
+      syncMountedRows();
     });
   }
 
-  function setOpen(open) {
-    state.open = !!open;
-    try { localStorage.setItem(STORAGE_KEY_OPEN, state.open ? '1' : '0'); } catch (e) {}
-    if (state.open) loadConfig();
-    render();
+  function findCodexAnchorRow() {
+    return document.getElementById('cfg-field-codexResponseSteering')
+      || document.getElementById('cfg-field-codexOrphanDelegationCompatibility')
+      || document.getElementById('cfg-field-codexDisableCloaking');
   }
 
-  function render() {
-    if (!rootEl || !state.authValue) return;
-    applyThemeVars();
-    rootEl.style.display = '';
+  function buildNativeToggleRow(anchorRow, item) {
+    var row = document.createElement('div');
+    row.id = item.id;
+    row.className = anchorRow.className;
+    row.setAttribute(MARKER_ATTR, item.field);
 
-    if (!state.open) {
-      var anyOn = state.allowCodexClients || state.estimateCacheWrite;
-      rootEl.innerHTML = '';
-      var fab = document.createElement('button');
-      fab.type = 'button';
-      fab.className = 'siwc-fab';
-      fab.setAttribute('aria-label', 'Open Codex SIWC Settings');
-      fab.innerHTML = '<span class="siwc-dot' + (anyOn ? ' on' : '') + '"></span><span>Codex SIWC 开关</span>';
-      fab.addEventListener('click', function () { setOpen(true); });
-      rootEl.appendChild(fab);
+    var anchorCopy = anchorRow.querySelector('[class*="Field-module__rowCopy___"]');
+    var anchorLabelLine = anchorRow.querySelector('[class*="Field-module__rowLabelLine___"]');
+    var anchorLabel = anchorRow.querySelector('[class*="Field-module__rowLabel___"]');
+    var anchorDesc = anchorRow.querySelector('[class*="Field-module__rowDescription___"]');
+    var anchorControl = anchorRow.querySelector('[class*="Field-module__rowControl___"]');
+    var anchorSwitchRoot = anchorRow.querySelector('[class*="ToggleSwitch-module__root___"]');
+    var anchorTrack = anchorRow.querySelector('[class*="ToggleSwitch-module__track___"]');
+    var anchorThumb = anchorRow.querySelector('[class*="ToggleSwitch-module__thumb___"]');
+
+    var copy = document.createElement('div');
+    if (anchorCopy) copy.className = anchorCopy.className;
+
+    var labelLine = document.createElement('div');
+    if (anchorLabelLine) labelLine.className = anchorLabelLine.className;
+
+    var inputId = 'cpa-siwc-input-' + item.field;
+    var label = document.createElement('label');
+    label.setAttribute('for', inputId);
+    if (anchorLabel) label.className = anchorLabel.className;
+    label.textContent = item.title;
+    labelLine.appendChild(label);
+    copy.appendChild(labelLine);
+
+    var desc = document.createElement('div');
+    if (anchorDesc) {
+      desc.className = anchorDesc.className.replace(/\bvisually-hidden-focusable\b/g, '').trim();
+    } else {
+      desc.style.fontSize = '12px';
+      desc.style.color = 'var(--text-secondary, #4d4c52)';
+      desc.style.marginTop = '4px';
+    }
+    desc.textContent = item.desc;
+    copy.appendChild(desc);
+
+    var statusEl = document.createElement('div');
+    statusEl.className = 'cpa-siwc-status';
+    statusEl.setAttribute('data-cpa-siwc-status', item.field);
+    copy.appendChild(statusEl);
+
+    var control = document.createElement('div');
+    if (anchorControl) control.className = anchorControl.className;
+
+    var swLabel = document.createElement('label');
+    if (anchorSwitchRoot) {
+      swLabel.className = anchorSwitchRoot.className.replace(/\S*ToggleSwitch-module__disabled___\S*/g, '').trim();
+    }
+    swLabel.setAttribute('data-cpa-siwc-switch-root', item.field);
+
+    var checkbox = document.createElement('input');
+    checkbox.id = inputId;
+    checkbox.type = 'checkbox';
+    checkbox.setAttribute('data-siwc-field', item.field);
+    checkbox.checked = Boolean(state[item.prop]);
+    checkbox.disabled = Boolean(state.loading || state.saving[item.field] || !state.authValue);
+    checkbox.addEventListener('change', function (e) {
+      toggleSetting(item.field, item.prop, Boolean(e.target.checked));
+    });
+
+    var track = document.createElement('span');
+    if (anchorTrack) track.className = anchorTrack.className;
+    var thumb = document.createElement('span');
+    if (anchorThumb) thumb.className = anchorThumb.className;
+    track.appendChild(thumb);
+
+    swLabel.appendChild(checkbox);
+    swLabel.appendChild(track);
+    control.appendChild(swLabel);
+
+    row.appendChild(copy);
+    row.appendChild(control);
+    return row;
+  }
+
+  function syncMountedRows() {
+    ITEMS.forEach(function (item) {
+      var input = document.querySelector('input[data-siwc-field="' + item.field + '"]');
+      if (input) {
+        input.checked = Boolean(state[item.prop]);
+        input.disabled = Boolean(state.loading || state.saving[item.field] || !state.authValue);
+      }
+      var statusEl = document.querySelector('[data-cpa-siwc-status="' + item.field + '"]');
+      if (statusEl) {
+        var st = state.statusByField[item.field];
+        statusEl.textContent = st && st.text ? st.text : '';
+        statusEl.className = 'cpa-siwc-status' + (st && st.text ? (st.err ? ' err' : ' ok') : '');
+      }
+    });
+  }
+
+  function tryMount() {
+    if (!document.body) return;
+    var anchorRow = findCodexAnchorRow();
+    if (!anchorRow || !anchorRow.parentElement) return;
+    ensureStyles();
+
+    var listEl = anchorRow.parentElement;
+    var insertedAny = false;
+    var insertAfter = anchorRow;
+    ITEMS.forEach(function (item) {
+      var existing = listEl.querySelector('[' + MARKER_ATTR + '="' + item.field + '"]');
+      if (existing) {
+        insertAfter = existing;
+        return;
+      }
+      var row = buildNativeToggleRow(anchorRow, item);
+      if (insertAfter.nextSibling) {
+        listEl.insertBefore(row, insertAfter.nextSibling);
+      } else {
+        listEl.appendChild(row);
+      }
+      insertAfter = row;
+      insertedAny = true;
+    });
+
+    if (insertedAny && state.authValue && !state.loaded && !state.loading) {
+      loadConfig();
+    }
+    syncMountedRows();
+  }
+
+  var rafScheduled = false;
+  function scheduleMount() {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    var run = function () {
+      rafScheduled = false;
+      tryMount();
+    };
+    if (typeof window.requestAnimationFrame === 'function') {
+      window.requestAnimationFrame(run);
+    } else {
+      setTimeout(run, 16);
+    }
+  }
+
+  function startObserver() {
+    if (!document.body) {
+      document.addEventListener('DOMContentLoaded', startObserver, { once: true });
       return;
     }
-
-    rootEl.innerHTML = '';
-    var card = document.createElement('div');
-    card.className = 'siwc-card';
-
-    var hdr = document.createElement('div');
-    hdr.className = 'siwc-hdr';
-    var title = document.createElement('span');
-    title.textContent = 'Codex SIWC 开关';
-    var actions = document.createElement('div');
-    actions.className = 'siwc-hdr-actions';
-
-    var refreshBtn = document.createElement('button');
-    refreshBtn.type = 'button';
-    refreshBtn.className = 'siwc-icon-btn';
-    refreshBtn.title = '刷新';
-    refreshBtn.textContent = '↻';
-    refreshBtn.addEventListener('click', function () { loadConfig(); });
-
-    var closeBtn = document.createElement('button');
-    closeBtn.type = 'button';
-    closeBtn.className = 'siwc-icon-btn';
-    closeBtn.title = '收起';
-    closeBtn.textContent = '✕';
-    closeBtn.addEventListener('click', function () { setOpen(false); });
-
-    actions.appendChild(refreshBtn);
-    actions.appendChild(closeBtn);
-    hdr.appendChild(title);
-    hdr.appendChild(actions);
-    card.appendChild(hdr);
-
-    var body = document.createElement('div');
-    body.className = 'siwc-body';
-
-    var items = [
-      {
-        field: 'allow-siwc-for-codex-clients',
-        prop: 'allowCodexClients',
-        title: '允许 Codex 客户端走 SIWC',
-        desc: '开启后 Codex CLI / TUI / Desktop / ACP 请求也会走 SIWC（图片接口除外）'
-      },
-      {
-        field: 'estimate-siwc-cache-write-tokens',
-        prop: 'estimateCacheWrite',
-        title: 'SIWC 估算写缓存 Token',
-        desc: '上游返回 0 时按 prompt_cache_key 估算 cache_write_tokens'
-      }
-    ];
-
-    items.forEach(function (item) {
-      var row = document.createElement('div');
-      row.className = 'siwc-row';
-
-      var meta = document.createElement('div');
-      meta.className = 'siwc-meta';
-
-      var t = document.createElement('div');
-      t.className = 'siwc-title';
-      t.textContent = item.title;
-
-      var k = document.createElement('div');
-      k.className = 'siwc-key';
-      k.textContent = item.field;
-
-      var d = document.createElement('div');
-      d.className = 'siwc-desc';
-      d.textContent = item.desc;
-
-      meta.appendChild(t);
-      meta.appendChild(k);
-      meta.appendChild(d);
-
-      var sw = document.createElement('button');
-      sw.type = 'button';
-      sw.role = 'switch';
-      sw.setAttribute('aria-checked', state[item.prop] ? 'true' : 'false');
-      sw.setAttribute('data-siwc-field', item.field);
-      sw.className = 'siwc-switch' + (state[item.prop] ? ' on' : '');
-      sw.disabled = Boolean(state.loading || state.saving[item.field]);
-      sw.addEventListener('click', function () {
-        toggleSetting(item.field, item.prop);
-      });
-
-      row.appendChild(meta);
-      row.appendChild(sw);
-      body.appendChild(row);
-    });
-
-    card.appendChild(body);
-
-    var foot = document.createElement('div');
-    foot.className = 'siwc-foot' + (state.statusError ? ' err' : (state.statusText ? ' ok' : ''));
-    foot.textContent = state.statusText || 'oauth.providers.codex';
-    card.appendChild(foot);
-
-    rootEl.appendChild(card);
+    tryMount();
+    if (typeof MutationObserver === 'function') {
+      new MutationObserver(scheduleMount).observe(document.body, { childList: true, subtree: true });
+    }
   }
+
+  startObserver();
 })();
 </script>`
 
-// injectManagementSIWCControls injects the Codex SIWC toggle widget into management.html
-// right after <head> (falling back to before the final </body> or appending) so XHR/fetch hooks
-// install before app scripts run and cannot match literal "</head>" strings inside JS/CSS bundles.
+// injectManagementSIWCControls injects the Codex SIWC toggle rows into the /config
+// visual editor's Codex section right after <head> so XHR/fetch hooks install before app scripts run.
 func injectManagementSIWCControls(html []byte) []byte {
 	if len(html) == 0 || bytes.Contains(html, []byte(managementSIWCUIScriptMarker)) {
 		return html

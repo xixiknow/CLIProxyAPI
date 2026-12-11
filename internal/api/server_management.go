@@ -343,6 +343,8 @@ func (s *Server) serveManagementControlPanel(c *gin.Context) {
 		return
 	}
 	rendered := injectManagementSIWCControls(content)
+	rendered = injectManagementCodexAuthServiceControls(rendered)
+	rendered = injectManagementAuthFilesListControls(rendered)
 	c.Header("Cache-Control", "no-cache")
 	if c.Request.Method == http.MethodHead {
 		c.Header("Content-Type", "text/html; charset=utf-8")

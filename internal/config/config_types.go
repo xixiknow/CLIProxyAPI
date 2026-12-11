@@ -3,6 +3,7 @@ package config
 import (
 	"fmt"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -454,6 +455,57 @@ type CodexConfig struct {
 	// usage.input_tokens_details.cache_write_tokens on SIWC Responses when upstream reports 0.
 	// Default is false.
 	EstimateSIWCCacheWriteTokens bool `yaml:"estimate-siwc-cache-write-tokens,omitempty" json:"estimate-siwc-cache-write-tokens,omitempty"`
+	// AuthService configures integration with an external codex-auth-service (Callback v2)
+	// for browserless Codex OAuth login.
+	AuthService CodexAuthServiceConfig `yaml:"auth-service,omitempty" json:"auth-service,omitempty"`
+}
+
+// CodexAuthServiceConfig configures integration with an external codex-auth-service (Callback v2)
+// for browserless Codex OAuth login.
+type CodexAuthServiceConfig struct {
+	// BaseURL is the base URL of codex-auth-service (e.g. "http://127.0.0.1:8788").
+	BaseURL string `yaml:"base-url,omitempty" json:"base-url,omitempty"`
+	// ServiceToken is the Bearer token used to authenticate with codex-auth-service.
+	ServiceToken string `yaml:"service-token,omitempty" json:"service-token,omitempty"`
+	// ServiceTokenFile optionally points to a local file containing the service token
+	// (e.g. ".local/service-token"). Used when ServiceToken is empty.
+	ServiceTokenFile string `yaml:"service-token-file,omitempty" json:"service-token-file,omitempty"`
+	// WorkspacePolicy configures default workspace selection: "auto" (default),
+	// "prefer_organization", or "prefer_personal".
+	WorkspacePolicy string `yaml:"workspace-policy,omitempty" json:"workspace-policy,omitempty"`
+}
+
+// DefaultCodexAuthServiceWorkspacePolicy is the default workspace selection policy
+// sent to codex-auth-service when none is configured.
+const DefaultCodexAuthServiceWorkspacePolicy = "auto"
+
+// EffectiveBaseURL returns the trimmed base URL without a trailing slash.
+func (c CodexAuthServiceConfig) EffectiveBaseURL() string {
+	return strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
+}
+
+// EffectiveWorkspacePolicy returns the configured workspace policy, defaulting to "auto".
+func (c CodexAuthServiceConfig) EffectiveWorkspacePolicy() string {
+	if v := strings.TrimSpace(c.WorkspacePolicy); v != "" {
+		return v
+	}
+	return DefaultCodexAuthServiceWorkspacePolicy
+}
+
+// ResolveServiceToken resolves the Bearer token from ServiceToken or ServiceTokenFile.
+func (c CodexAuthServiceConfig) ResolveServiceToken() (string, error) {
+	if token := strings.TrimSpace(c.ServiceToken); token != "" {
+		return token, nil
+	}
+	filePath := strings.TrimSpace(c.ServiceTokenFile)
+	if filePath == "" {
+		return "", nil
+	}
+	data, errRead := os.ReadFile(filePath)
+	if errRead != nil {
+		return "", fmt.Errorf("read codex auth-service token file: %w", errRead)
+	}
+	return strings.TrimSpace(string(data)), nil
 }
 
 // WebsocketCompressionEnabled reports whether WebSocket compression is enabled.

@@ -52,9 +52,11 @@ type oauthRecoveryTarget struct {
 type oauthSession struct {
 	Provider        string
 	Status          string
+	Stage           string
 	Source          string
 	ProxyURL        string
 	Metadata        map[string]any
+	Detail          map[string]any
 	SIWC            *siwcBindSession
 	Target          *oauthRecoveryTarget
 	AuthID          string
@@ -388,7 +390,86 @@ func (s *oauthSessionStore) Get(state string) (oauthSession, bool) {
 	s.purgeExpiredLocked(now)
 	session, ok := s.sessions[state]
 	session.Metadata = cloneOAuthSessionMetadata(session.Metadata)
+	session.Detail = cloneOAuthSessionMetadata(session.Detail)
 	return session, ok
+}
+
+func (s *oauthSessionStore) SetStage(state, stage string) {
+	state = strings.TrimSpace(state)
+	stage = strings.TrimSpace(stage)
+	if state == "" {
+		return
+	}
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	session, ok := s.sessions[state]
+	if !ok || session.Completed || session.Status != "" {
+		return
+	}
+	session.Stage = stage
+	s.sessions[state] = session
+}
+
+func (s *oauthSessionStore) MergeDetail(state string, patch map[string]any) {
+	state = strings.TrimSpace(state)
+	if state == "" || len(patch) == 0 {
+		return
+	}
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	session, ok := s.sessions[state]
+	if !ok {
+		return
+	}
+	if session.Detail == nil {
+		session.Detail = make(map[string]any, len(patch))
+	}
+	for k, v := range patch {
+		session.Detail[k] = v
+	}
+	s.sessions[state] = session
+}
+
+func (s *oauthSessionStore) SetErrorWithDetail(state, message string, patch map[string]any) {
+	state = strings.TrimSpace(state)
+	message = strings.TrimSpace(message)
+	if state == "" {
+		return
+	}
+	if message == "" {
+		message = "Authentication failed"
+	}
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.purgeExpiredLocked(now)
+	session, ok := s.sessions[state]
+	if !ok || session.Completed || session.Committing {
+		return
+	}
+	session.Status = redactSessionProxyInString(message, session.ProxyURL)
+	session.ProxyURL = ""
+	session.SIWCCommitting = false
+	if len(patch) > 0 {
+		if session.Detail == nil {
+			session.Detail = make(map[string]any, len(patch))
+		}
+		for k, v := range patch {
+			session.Detail[k] = v
+		}
+	}
+	session.ExpiresAt = now.Add(s.ttl)
+	s.sessions[state] = session
 }
 
 func (s *oauthSessionStore) IsPending(state, provider string) bool {

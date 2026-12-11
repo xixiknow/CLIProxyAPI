@@ -1,0 +1,1166 @@
+package management
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/MoeForge/moego/json"
+	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
+	log "github.com/sirupsen/logrus"
+)
+
+type codexAuthServiceRunner interface {
+	Authenticate(ctx context.Context, req codex.AuthServiceRequest, expectedState string, opts codex.AuthServiceOptions) (*codex.AuthServiceCallbackResult, error)
+	AuthenticateSIWC(ctx context.Context, req codex.AuthServiceRequest, expectedState, expectedRedirectURI string, opts codex.AuthServiceOptions) (*codex.AuthServiceCallbackResult, error)
+	CancelTask(ctx context.Context, taskID string) error
+}
+
+type codexAuthServiceHealthChecker interface {
+	CheckHealth(ctx context.Context) (*codex.AuthServiceHealth, error)
+}
+
+var (
+	newCodexAuthServiceRunner = func(baseURL, serviceToken string) (codexAuthServiceRunner, error) {
+		return codex.NewAuthServiceClient(baseURL, serviceToken)
+	}
+	newCodexAuthServiceHealthChecker = func(baseURL string) (codexAuthServiceHealthChecker, error) {
+		return codex.NewAuthServiceHealthClient(baseURL)
+	}
+	verifyCodexAuthServiceIDToken     = codex.VerifyCodexIDToken
+	verifyCodexAuthServiceSIWCIDToken = codex.VerifyCodexSIWCIDToken
+)
+
+type codexAuthServiceConfigView struct {
+	BaseURL               string `json:"base_url"`
+	HasServiceToken       bool   `json:"has_service_token"`
+	ServiceTokenFile      string `json:"service_token_file"`
+	WorkspacePolicy       string `json:"workspace_policy"`
+	Configured            bool   `json:"configured"`
+	GlobalProxyConfigured bool   `json:"global_proxy_configured"`
+}
+
+func buildCodexAuthServiceConfigView(cfg *config.Config) codexAuthServiceConfigView {
+	var authSvcCfg config.CodexAuthServiceConfig
+	globalProxyConfigured := false
+	if cfg != nil {
+		authSvcCfg = cfg.Codex.AuthService
+		globalProxyConfigured = strings.TrimSpace(cfg.ProxyURL) != ""
+	}
+	baseURL := authSvcCfg.EffectiveBaseURL()
+	policy := authSvcCfg.EffectiveWorkspacePolicy()
+	resolvedToken, errToken := authSvcCfg.ResolveServiceToken()
+	hasToken := errToken == nil && strings.TrimSpace(resolvedToken) != ""
+	configured := baseURL != "" && hasToken
+	return codexAuthServiceConfigView{
+		BaseURL:               baseURL,
+		HasServiceToken:       hasToken,
+		ServiceTokenFile:      strings.TrimSpace(authSvcCfg.ServiceTokenFile),
+		WorkspacePolicy:       policy,
+		Configured:            configured,
+		GlobalProxyConfigured: globalProxyConfigured,
+	}
+}
+
+// GetCodexAuthServiceConfig returns the sanitized codex-auth-service configuration.
+// It never returns the raw service token.
+func (h *Handler) GetCodexAuthServiceConfig(c *gin.Context) {
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, buildCodexAuthServiceConfigView(h.configSnapshot()))
+}
+
+type codexAuthServiceConfigUpdateRequest struct {
+	BaseURL           *string `json:"base_url"`
+	ServiceToken      *string `json:"service_token"`
+	ClearServiceToken bool    `json:"clear_service_token"`
+	ServiceTokenFile  *string `json:"service_token_file"`
+	WorkspacePolicy   *string `json:"workspace_policy"`
+}
+
+// PutCodexAuthServiceConfig updates and persists oauth.providers.codex.auth-service settings.
+func (h *Handler) PutCodexAuthServiceConfig(c *gin.Context) {
+	rawBody, errRead := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+	if errRead != nil {
+		c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), gin.H{"error": "invalid request body"})
+		return
+	}
+	var req codexAuthServiceConfigUpdateRequest
+	if errUnmarshal := json.Unmarshal(rawBody, &req); errUnmarshal != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
+		return
+	}
+
+	h.mu.Lock()
+	if h.cfg == nil {
+		h.mu.Unlock()
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "configuration unavailable"})
+		return
+	}
+	next := h.cfg.Codex.AuthService
+
+	if req.BaseURL != nil {
+		trimmed := strings.TrimSpace(*req.BaseURL)
+		if trimmed == "" {
+			next.BaseURL = ""
+		} else {
+			validated, errURL := codex.ValidateAuthServiceBaseURL(trimmed)
+			if errURL != nil {
+				h.mu.Unlock()
+				c.JSON(http.StatusBadRequest, gin.H{"error": errURL.Error()})
+				return
+			}
+			next.BaseURL = validated
+		}
+	}
+	if req.ClearServiceToken {
+		next.ServiceToken = ""
+	} else if req.ServiceToken != nil {
+		if trimmed := strings.TrimSpace(*req.ServiceToken); trimmed != "" {
+			next.ServiceToken = trimmed
+		}
+	}
+	if req.ServiceTokenFile != nil {
+		next.ServiceTokenFile = strings.TrimSpace(*req.ServiceTokenFile)
+	}
+	if req.WorkspacePolicy != nil {
+		policy, errPolicy := codex.NormalizeAuthServiceWorkspacePolicy(*req.WorkspacePolicy)
+		if errPolicy != nil {
+			h.mu.Unlock()
+			c.JSON(http.StatusBadRequest, gin.H{"error": errPolicy.Error()})
+			return
+		}
+		next.WorkspacePolicy = policy
+	}
+
+	prev := h.cfg.Codex.AuthService
+	h.cfg.Codex.AuthService = next
+	var snapshot configReloadSnapshot
+	if strings.TrimSpace(h.configFilePath) != "" {
+		var okSave bool
+		snapshot, okSave = h.saveConfigAndSnapshotLocked(c)
+		if !okSave {
+			h.cfg.Codex.AuthService = prev
+			h.mu.Unlock()
+			return
+		}
+	}
+	view := buildCodexAuthServiceConfigView(h.cfg)
+	h.mu.Unlock()
+
+	if snapshot.cfg != nil {
+		h.reloadConfigAfterManagementSaveAsync(c.Request.Context(), snapshot)
+	}
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, view)
+}
+
+// CheckCodexAuthServiceHealth probes /healthz and /readyz on the configured (or overridden) codex-auth-service.
+func (h *Handler) CheckCodexAuthServiceHealth(c *gin.Context) {
+	cfg := h.configSnapshot()
+	baseURL := ""
+	if cfg != nil {
+		baseURL = cfg.Codex.AuthService.EffectiveBaseURL()
+	}
+
+	if c.Request != nil && c.Request.Body != nil {
+		rawBody, errRead := io.ReadAll(io.LimitReader(c.Request.Body, 16*1024))
+		if errRead != nil {
+			c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), gin.H{"error": "invalid request body"})
+			return
+		}
+		if len(strings.TrimSpace(string(rawBody))) > 0 {
+			var req struct {
+				BaseURL string `json:"base_url"`
+			}
+			if errUnmarshal := json.Unmarshal(rawBody, &req); errUnmarshal != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
+				return
+			}
+			if trimmed := strings.TrimSpace(req.BaseURL); trimmed != "" {
+				baseURL = trimmed
+			}
+		}
+	}
+
+	if baseURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "codex auth-service base_url is not configured"})
+		return
+	}
+	checker, errChecker := newCodexAuthServiceHealthChecker(baseURL)
+	if errChecker != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errChecker.Error()})
+		return
+	}
+	health, errHealth := checker.CheckHealth(c.Request.Context())
+	if errHealth != nil {
+		c.JSON(http.StatusBadGateway, gin.H{"ok": false, "ready": false, "error": errHealth.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, health)
+}
+
+type codexAuthServiceLoginRequest struct {
+	Email             string `json:"email"`
+	Password          string `json:"password"`
+	MFASecret         string `json:"mfa_secret"`
+	WorkspacePolicy   string `json:"workspace_policy"`
+	ExpectedAccountID string `json:"expected_account_id"`
+	BindSIWC          bool   `json:"bind_siwc"`
+	AgentName         string `json:"agent_name"`
+	ProxyURL          string `json:"proxy_url"`
+	ProxyURLKebab     string `json:"proxy-url"`
+	Name              string `json:"name"`
+	TargetAuthID      string `json:"target_auth_id"`
+	AuthID            string `json:"auth_id"`
+	AuthIndex         string `json:"auth_index"`
+	Verify            bool   `json:"verify"`
+	VerifyModel       string `json:"verify_model"`
+}
+
+// StartCodexAuthServiceLogin initiates an asynchronous browserless Codex OAuth login
+// via codex-auth-service (Callback v2). Progress and completion are polled via
+// GET /v8/management/oauth/status?state=<state>, and cancellation uses
+// DELETE /v8/management/oauth/session?state=<state>.
+func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
+	rawBody, errRead := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+	if errRead != nil {
+		c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), gin.H{"error": "invalid request body"})
+		return
+	}
+	var req codexAuthServiceLoginRequest
+	if errUnmarshal := json.Unmarshal(rawBody, &req); errUnmarshal != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
+		return
+	}
+
+	baseCfg := h.configSnapshot()
+	if baseCfg == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "configuration unavailable"})
+		return
+	}
+	authSvcCfg := baseCfg.Codex.AuthService
+	baseURL := authSvcCfg.EffectiveBaseURL()
+	if baseURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "codex auth-service base_url is not configured"})
+		return
+	}
+	serviceToken, errToken := authSvcCfg.ResolveServiceToken()
+	if errToken != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errToken.Error()})
+		return
+	}
+	if strings.TrimSpace(serviceToken) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "codex auth-service service_token is not configured"})
+		return
+	}
+
+	email := strings.TrimSpace(req.Email)
+	if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
+		return
+	}
+	if req.Password == "" || len(req.Password) > 4096 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
+		return
+	}
+	if _, errMFA := codex.NormalizeAuthServiceMFASecret(req.MFASecret); errMFA != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMFA.Error()})
+		return
+	}
+
+	policyInput := strings.TrimSpace(req.WorkspacePolicy)
+	if policyInput == "" {
+		policyInput = authSvcCfg.EffectiveWorkspacePolicy()
+	}
+	workspacePolicy, errPolicy := codex.NormalizeAuthServiceWorkspacePolicy(policyInput)
+	if errPolicy != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errPolicy.Error()})
+		return
+	}
+	expectedAccountID, errAccount := codex.ValidateAuthServiceExpectedAccountID(req.ExpectedAccountID)
+	if errAccount != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errAccount.Error()})
+		return
+	}
+	agentName, errAgent := codex.ValidateAuthServiceAgentName(req.AgentName)
+	if errAgent != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errAgent.Error()})
+		return
+	}
+
+	rawProxySnake := strings.TrimSpace(req.ProxyURL)
+	rawProxyKebab := strings.TrimSpace(req.ProxyURLKebab)
+	if rawProxySnake != "" && rawProxyKebab != "" && rawProxySnake != rawProxyKebab {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+		return
+	}
+	rawSessionProxy := rawProxySnake
+	if rawSessionProxy == "" {
+		rawSessionProxy = rawProxyKebab
+	}
+	sessionProxyURL, errProxy := validateOAuthSessionProxyURL(rawSessionProxy)
+	if errProxy != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+		return
+	}
+
+	// Optional targeted credential recovery (matches StartOAuthV8 semantics).
+	targetName := firstNonEmpty(strings.TrimSpace(req.Name), strings.TrimSpace(req.TargetAuthID), strings.TrimSpace(req.AuthID))
+	targetAuthIndex := strings.TrimSpace(req.AuthIndex)
+	var (
+		recoveryTarget    oauthRecoveryTarget
+		hasRecoveryTarget bool
+	)
+	if targetName != "" || targetAuthIndex != "" {
+		targetAuth, okTarget := h.lookupAuthFile(targetName, targetAuthIndex)
+		if !okTarget || targetAuth == nil {
+			c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+			return
+		}
+		if !h.oauthTargetAuthMatches(targetAuth, "codex") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "target credential is not a codex credential"})
+			return
+		}
+		targetPath := ""
+		if targetAuth.Attributes != nil {
+			targetPath = strings.TrimSpace(targetAuth.Attributes[coreauth.AttributePath])
+		}
+		targetFileName := firstNonEmpty(strings.TrimSpace(targetAuth.FileName), targetAuth.ID)
+		effectiveTargetAuth := targetAuth
+		diskPath := targetPath
+		if diskPath == "" && targetFileName != "" && strings.TrimSpace(baseCfg.AuthDir) != "" {
+			diskPath = filepath.Join(baseCfg.AuthDir, targetFileName)
+		}
+		if diskPath != "" {
+			if raw, errDisk := os.ReadFile(diskPath); errDisk == nil && len(raw) > 0 {
+				var diskMeta map[string]any
+				if json.Unmarshal(raw, &diskMeta) == nil && len(diskMeta) > 0 {
+					merged := make(map[string]any, len(diskMeta)+len(targetAuth.Metadata))
+					for k, v := range diskMeta {
+						merged[k] = v
+					}
+					for k, v := range targetAuth.Metadata {
+						merged[k] = v
+					}
+					cloned := *targetAuth
+					cloned.Metadata = merged
+					effectiveTargetAuth = &cloned
+				}
+			}
+		}
+		targetEmail, targetAccountID := authIdentityEmailAndAccountID(effectiveTargetAuth)
+		targetOrgID := authIdentityOrganizationID(effectiveTargetAuth)
+		recoveryTarget = oauthRecoveryTarget{
+			AuthID:           targetAuth.ID,
+			FileName:         targetFileName,
+			Path:             targetPath,
+			Provider:         "codex",
+			Email:            targetEmail,
+			AccountID:        targetAccountID,
+			OrganizationID:   targetOrgID,
+			VerifyAfterLogin: req.Verify,
+			VerifyModel:      strings.TrimSpace(req.VerifyModel),
+		}
+		hasRecoveryTarget = true
+		if expectedAccountID == "" && strings.TrimSpace(targetAccountID) != "" {
+			if validated, errTargetAcct := codex.ValidateAuthServiceExpectedAccountID(targetAccountID); errTargetAcct == nil {
+				expectedAccountID = validated
+			}
+		}
+	}
+
+	// Resolve effective proxy: session proxy -> global proxy-url -> direct (proxy: null).
+	oauthCfg := h.oauthConfigWithProxy(sessionProxyURL)
+	effectiveProxyURL := ""
+	if oauthCfg != nil {
+		effectiveProxyURL = strings.TrimSpace(oauthCfg.ProxyURL)
+	}
+	proxyMode := "direct"
+	if sessionProxyURL != "" {
+		proxyMode = "session_proxy"
+	} else if effectiveProxyURL != "" {
+		proxyMode = "global_proxy"
+	}
+	if effectiveProxyURL != "" {
+		if _, errResolvedProxy := codex.ResolveAuthServiceProxy(effectiveProxyURL, nil); errResolvedProxy != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "configured proxy URL is unsupported by codex-auth-service"})
+			return
+		}
+	}
+
+	runner, errRunner := newCodexAuthServiceRunner(baseURL, serviceToken)
+	if errRunner != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errRunner.Error()})
+		return
+	}
+
+	exchangeSession, errSession := codex.NewAuthServiceExchangeSession(time.Now())
+	if errSession != nil {
+		log.Errorf("Failed to initialize codex auth-service OAuth session: %v", errSession)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate oauth session"})
+		return
+	}
+
+	openaiAuth := newCodexOAuthService(oauthCfg)
+	authURL, errAuthURL := openaiAuth.GenerateAuthURL(exchangeSession.State, exchangeSession.PKCE)
+	if errAuthURL != nil {
+		log.Errorf("Failed to generate codex authorization URL: %v", errAuthURL)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate authorization url"})
+		return
+	}
+
+	state := exchangeSession.State
+	taskID := strings.ToLower(uuid.NewString())
+	RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
+	if hasRecoveryTarget {
+		SetOAuthSessionTarget(state, recoveryTarget)
+	}
+	oauthSessions.SetStage(state, "authorizing")
+	oauthSessions.MergeDetail(state, map[string]any{
+		"task_id":    taskID,
+		"proxy_mode": proxyMode,
+	})
+
+	bgCtx := PopulateAuthContext(context.Background(), c)
+	authReq := codex.AuthServiceRequest{
+		TaskID:            taskID,
+		Email:             email,
+		Password:          req.Password,
+		MFASecret:         req.MFASecret,
+		AuthURL:           authURL,
+		ProxyURL:          effectiveProxyURL,
+		WorkspacePolicy:   workspacePolicy,
+		ExpectedAccountID: expectedAccountID,
+		ExpiresAt:         exchangeSession.ExpiresAt,
+	}
+
+	go func() {
+		runCtx, cancelRun := context.WithCancel(bgCtx)
+		defer cancelRun()
+		go watchOAuthSessionCancel(runCtx, cancelRun, state, "codex")
+
+		callbackRes, errAuth := runner.Authenticate(runCtx, authReq, state, codex.AuthServiceOptions{
+			OnProgress: func(stage string) {
+				oauthSessions.SetStage(state, stage)
+			},
+		})
+		if errAuth != nil {
+			if !IsOAuthSessionPending(state, "codex") {
+				_ = runner.CancelTask(context.Background(), taskID)
+				return
+			}
+			msg, detail := formatCodexAuthServiceError(errAuth, proxyMode, effectiveProxyURL)
+			log.Warnf("codex auth-service login failed (task_id=%s proxy_mode=%s): %s", taskID, proxyMode, msg)
+			oauthSessions.SetErrorWithDetail(state, msg, detail)
+			return
+		}
+
+		if !IsOAuthSessionPending(state, "codex") {
+			return
+		}
+
+		oauthSessions.SetStage(state, "exchanging_token")
+		bundle, errExchange := exchangeSession.Exchange(runCtx, callbackRes.CallbackURL, func(ctx context.Context, code string, pkce *codex.PKCECodes) (*codex.CodexAuthBundle, error) {
+			return openaiAuth.ExchangeCodeForTokens(ctx, code, pkce)
+		}, time.Now())
+		if errExchange != nil {
+			if !IsOAuthSessionPending(state, "codex") {
+				return
+			}
+			msg, detail := formatCodexAuthServiceError(errExchange, proxyMode, effectiveProxyURL)
+			log.Warnf("codex auth-service token exchange failed (task_id=%s): %s", taskID, msg)
+			oauthSessions.SetErrorWithDetail(state, msg, detail)
+			return
+		}
+
+		if !IsOAuthSessionPending(state, "codex") {
+			return
+		}
+
+		oauthSessions.SetStage(state, "verifying_identity")
+		verifyAccountID := expectedAccountID
+		if callbackRes.SelectedWorkspace != nil && strings.TrimSpace(callbackRes.SelectedWorkspace.ID) != "" {
+			verifyAccountID = strings.TrimSpace(callbackRes.SelectedWorkspace.ID)
+		}
+		var verifyHTTPClient *http.Client
+		if provider, okClient := openaiAuth.(interface{ HTTPClient() *http.Client }); okClient {
+			verifyHTTPClient = provider.HTTPClient()
+		}
+		verifyCtx, cancelVerify := context.WithTimeout(runCtx, 30*time.Second)
+		verifiedIdentity, errVerify := verifyCodexAuthServiceIDToken(verifyCtx, verifyHTTPClient, bundle.TokenData.IDToken, email, verifyAccountID)
+		cancelVerify()
+		if errVerify != nil {
+			if !IsOAuthSessionPending(state, "codex") {
+				return
+			}
+			msg, detail := formatCodexAuthServiceError(errVerify, proxyMode, effectiveProxyURL)
+			log.Warnf("codex auth-service identity verification failed (task_id=%s): %s", taskID, msg)
+			oauthSessions.SetErrorWithDetail(state, msg, detail)
+			return
+		}
+
+		if verifiedIdentity != nil {
+			if strings.TrimSpace(verifiedIdentity.Email) != "" {
+				bundle.TokenData.Email = strings.TrimSpace(verifiedIdentity.Email)
+			}
+			if strings.TrimSpace(verifiedIdentity.AccountID) != "" {
+				bundle.TokenData.AccountID = strings.TrimSpace(verifiedIdentity.AccountID)
+			}
+			if strings.TrimSpace(verifiedIdentity.PlanType) != "" {
+				bundle.TokenData.PlanType = strings.TrimSpace(verifiedIdentity.PlanType)
+			}
+		}
+
+		oauthSessions.SetStage(state, "saving_credential")
+		planType := strings.TrimSpace(bundle.TokenData.PlanType)
+		if planType == "" {
+			planType = codex.DefaultPlanType
+		}
+		hashAccountID := ""
+		if acctID := strings.TrimSpace(bundle.TokenData.AccountID); acctID != "" {
+			digest := sha256.Sum256([]byte(acctID))
+			hashAccountID = hex.EncodeToString(digest[:])[:8]
+		}
+
+		tokenStorage := openaiAuth.CreateTokenStorage(bundle)
+		tokenStorage.PlanType = planType
+		fileName := codex.CredentialFileName(tokenStorage.Email, planType, hashAccountID, true)
+		metadata := map[string]any{
+			"email":      tokenStorage.Email,
+			"account_id": tokenStorage.AccountID,
+			"plan_type":  planType,
+		}
+		completionDetail := map[string]any{
+			"email":      tokenStorage.Email,
+			"account_id": tokenStorage.AccountID,
+			"plan_type":  planType,
+		}
+		if callbackRes.SelectedWorkspace != nil {
+			metadata["workspace_kind"] = callbackRes.SelectedWorkspace.Kind
+			metadata["workspace_selection_reason"] = callbackRes.SelectionReason
+			completionDetail["selected_workspace"] = callbackRes.SelectedWorkspace
+			completionDetail["selection_reason"] = callbackRes.SelectionReason
+			completionDetail["candidate_count"] = callbackRes.CandidateCount
+		}
+		oauthSessions.MergeDetail(state, completionDetail)
+
+		record := &coreauth.Auth{
+			ID:       fileName,
+			Provider: "codex",
+			FileName: fileName,
+			Storage:  tokenStorage,
+			Metadata: metadata,
+			Attributes: map[string]string{
+				"plan_type": planType,
+			},
+		}
+
+		if !req.BindSIWC {
+			savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(bgCtx, state, "codex", sessionProxyURL, record, "Failed to save authentication tokens", true)
+			if !okSaved {
+				return
+			}
+			log.Infof("codex auth-service login succeeded (task_id=%s account_id=%s saved=%s)", taskID, tokenStorage.AccountID, savedPath)
+			return
+		}
+
+		// Combined Codex + SIWC flow: persist the Codex credential first, then bind SIWC
+		// before completing the OAuth session so callers observe full progress.
+		savedPath, savedGrantHash, hadPrevAuth, prevVersion, prevEpoch, adopted, adoptedVersion, adoptedEpoch, adoptErr, verifyErr, okSaved := h.persistCodexAuthBeforeSIWC(bgCtx, state, sessionProxyURL, record)
+		if !okSaved {
+			return
+		}
+
+		if !IsOAuthSessionPending(state, "codex") {
+			return
+		}
+		oauthSessions.SetStage(state, "siwc_authorizing")
+		siwcTaskID := strings.ToLower(uuid.NewString())
+		siwcTokenData, _, errSIWC := h.executeCodexAuthServiceSIWCBind(
+			runCtx,
+			runner,
+			oauthCfg,
+			record.ID,
+			tokenStorage.AccountID,
+			email,
+			req.Password,
+			req.MFASecret,
+			agentName,
+			effectiveProxyURL,
+			siwcTaskID,
+			func(stage string) {
+				oauthSessions.SetStage(state, "siwc_"+stage)
+			},
+		)
+		if errSIWC != nil {
+			if !IsOAuthSessionPending(state, "codex") {
+				_ = runner.CancelTask(context.Background(), siwcTaskID)
+				return
+			}
+			siwcMsg, _ := formatCodexAuthServiceError(errSIWC, proxyMode, effectiveProxyURL)
+			log.Warnf("codex auth-service login saved credential %s but SIWC bind failed (siwc_task_id=%s): %s", record.ID, siwcTaskID, siwcMsg)
+			oauthSessions.MergeDetail(state, map[string]any{
+				"siwc_bound": false,
+				"siwc_error": siwcMsg,
+			})
+		} else {
+			oauthSessions.MergeDetail(state, map[string]any{
+				"siwc_bound":     true,
+				"siwc_client_id": siwcTokenData.ClientID,
+			})
+		}
+		if errGuard := claimOAuthSessionCommit(state, "codex"); errGuard != nil {
+			return
+		}
+		CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+		log.Infof("codex auth-service combined login+SIWC completed (task_id=%s siwc_task_id=%s account_id=%s saved=%s siwc_bound=%v)", taskID, siwcTaskID, tokenStorage.AccountID, savedPath, errSIWC == nil)
+	}()
+
+	respPayload := gin.H{
+		"status":     "ok",
+		"state":      state,
+		"task_id":    taskID,
+		"stage":      "authorizing",
+		"proxy_mode": proxyMode,
+	}
+	if hasRecoveryTarget {
+		respPayload["target_auth_id"] = recoveryTarget.AuthID
+	}
+	c.JSON(http.StatusOK, respPayload)
+}
+
+func formatCodexAuthServiceError(err error, proxyMode, proxyURL string) (string, map[string]any) {
+	detail := map[string]any{}
+	if err == nil {
+		return "Authentication failed", detail
+	}
+	var authErr *codex.AuthServiceError
+	if errors.As(err, &authErr) {
+		if authErr.Code != "" {
+			detail["error_code"] = authErr.Code
+		}
+		if authErr.Stage != "" {
+			detail["error_stage"] = authErr.Stage
+		}
+		detail["retryable"] = authErr.Retryable
+		if authErr.RetryAfter > 0 {
+			detail["retry_after"] = authErr.RetryAfter
+		}
+		msg := codexAuthServiceErrorMessage(authErr, proxyMode)
+		return redactSessionProxyInString(msg, proxyURL), detail
+	}
+	return redactSessionProxyInString(err.Error(), proxyURL), detail
+}
+
+func codexAuthServiceErrorMessage(err *codex.AuthServiceError, proxyMode string) string {
+	switch err.Code {
+	case "unauthorized":
+		return "codex-auth-service rejected the service token (401)"
+	case "capacity_exceeded":
+		if err.RetryAfter > 0 {
+			return fmt.Sprintf("codex-auth-service capacity exceeded; retry after %ds", err.RetryAfter)
+		}
+		return "codex-auth-service capacity exceeded"
+	case "engine_not_ready", "service_stopping":
+		return "codex-auth-service is not ready (" + err.Code + ")"
+	case "invalid_request":
+		if proxyMode == "direct" {
+			return "codex-auth-service rejected request (invalid_request): when no proxy is passed, ensure codex-auth-service is started with AUTH_ALLOW_DIRECT=true"
+		}
+		return "codex-auth-service rejected request (invalid_request)"
+	case "password_rejected":
+		return "OpenAI rejected the account password (password_rejected)"
+	case "mfa_secret_required":
+		return "Account requires TOTP 2FA; provide Base32 mfa_secret (mfa_secret_required)"
+	case "mfa_failed":
+		return "TOTP verification failed; check mfa_secret and system clock (mfa_failed)"
+	case "workspace_not_found":
+		return "Specified expected_account_id was not found in available workspaces (workspace_not_found)"
+	case "interaction_required", "unsupported_auth_state":
+		return "Login requires unsupported interactive step (" + err.Code + ")"
+	case "proxy_unreachable":
+		return "Proxy connection failed in codex-auth-service (proxy_unreachable)"
+	case "upstream_network_error", "upstream_timeout":
+		return "Upstream network error or timeout (" + err.Code + ")"
+	case "upstream_rate_limited":
+		return "Upstream OpenAI rate limit reached (upstream_rate_limited)"
+	case "auth_material_unavailable":
+		return "codex-auth-service dynamic auth material unavailable; check upstream SDK compatibility (auth_material_unavailable)"
+	case "auth_worker_failed":
+		return "codex-auth-service worker failed; check service concurrency/memory limits (auth_worker_failed)"
+	case "exchange_outcome_unknown":
+		return "Token exchange outcome unknown; start a fresh login session (exchange_outcome_unknown)"
+	case "token_verification_failed":
+		return "ID token signature/claims verification failed (token_verification_failed)"
+	case "identity_mismatch":
+		return "Verified ID token email or workspace did not match request (identity_mismatch)"
+	default:
+		if err.Message != "" {
+			return fmt.Sprintf("%s: %s", err.Code, err.Message)
+		}
+		if err.Code != "" {
+			return err.Code
+		}
+		return err.Error()
+	}
+}
+
+func (h *Handler) persistCodexAuthBeforeSIWC(ctx context.Context, state, sessionProxyURL string, record *coreauth.Auth) (
+	savedPath, savedGrantHash string,
+	hadPrevAuth bool,
+	prevVersion, prevEpoch uint64,
+	adopted bool,
+	adoptedVersion, adoptedEpoch uint64,
+	adoptErr, verifyErr string,
+	ok bool,
+) {
+	if record == nil {
+		SetOAuthSessionError(state, "Failed to save authentication tokens")
+		return "", "", false, 0, 0, false, 0, 0, "", "", false
+	}
+	target, hasTarget := GetOAuthSessionTarget(state)
+	isTargeted := hasTarget && strings.TrimSpace(target.AuthID) != ""
+	if isTargeted {
+		if strings.TrimSpace(target.Provider) != "" && strings.TrimSpace(record.Provider) != "" &&
+			!h.oauthTargetProviderMatches(target.Provider, record.Provider) {
+			SetOAuthSessionError(state, "Authenticated account does not match target credential")
+			return "", "", false, 0, 0, false, 0, 0, "", "", false
+		}
+		if !applyOAuthRecoveryTargetToRecord(target, record) {
+			SetOAuthSessionError(state, "Authenticated account does not match target credential")
+			return "", "", false, 0, 0, false, 0, 0, "", "", false
+		}
+		ctx = withTargetedOAuthSave(ctx)
+	}
+	if h != nil && h.authManager != nil {
+		if existing, okExisting := h.authManager.GetByID(record.ID); okExisting && existing != nil {
+			hadPrevAuth = true
+			prevVersion = existing.CredentialVersion
+			prevEpoch = existing.RegistrationEpoch
+		}
+	}
+	applySessionProxyToAuthRecord(record, sessionProxyURL)
+	var errSave error
+	savedPath, errSave = h.saveTokenRecord(ctx, record)
+	if errSave != nil && strings.TrimSpace(savedPath) == "" {
+		SetOAuthSessionError(state, "Failed to save authentication tokens")
+		log.Errorf("Failed to save authentication tokens before SIWC bind: %v", errSave)
+		return "", "", false, 0, 0, false, 0, 0, "", "", false
+	}
+	savedGrantHash = authGrantFingerprint(record)
+	if errSave != nil {
+		adoptErr = "Credential saved to storage, but runtime adoption failed"
+	} else if h != nil && h.authManager != nil {
+		if runtimeAuth, okRuntime := h.authManager.GetByID(record.ID); okRuntime && runtimeAuth != nil {
+			if authGrantFingerprint(runtimeAuth) == savedGrantHash || runtimeAuth.AdoptedGrantHash == savedGrantHash {
+				adopted = true
+				adoptedVersion = runtimeAuth.CredentialVersion
+				adoptedEpoch = runtimeAuth.RegistrationEpoch
+			} else {
+				adoptErr = "Credential saved to storage, but runtime did not adopt the new credential version"
+			}
+		} else {
+			adoptErr = "Credential saved to storage, but was not registered in active runtime"
+		}
+	}
+	if adopted && isTargeted && target.VerifyAfterLogin && h != nil && h.authManager != nil {
+		if _, errVerify := h.authManager.VerifyInference(ctx, record.ID, target.VerifyModel); errVerify != nil {
+			verifyErr = coreauth.SanitizeRenewalMessage(errVerify.Error())
+		}
+	}
+	return savedPath, savedGrantHash, hadPrevAuth, prevVersion, prevEpoch, adopted, adoptedVersion, adoptedEpoch, adoptErr, verifyErr, true
+}
+
+func (h *Handler) executeCodexAuthServiceSIWCBind(
+	ctx context.Context,
+	runner codexAuthServiceRunner,
+	cfg *config.Config,
+	targetID, expectedAccountID, email, password, mfaSecret, agentName, effectiveProxyURL, taskID string,
+	onProgress func(stage string),
+) (*codex.CodexSIWCTokenData, *codex.AuthServiceCallbackResult, error) {
+	if h == nil || h.authManager == nil {
+		return nil, nil, &codex.AuthServiceError{Code: "configuration_invalid", Message: "auth manager unavailable"}
+	}
+	if cfg == nil {
+		return nil, nil, &codex.AuthServiceError{Code: "configuration_invalid", Message: "configuration unavailable"}
+	}
+
+	h.siwcCommitMu.Lock()
+	h.mu.Lock()
+	manager, factory := h.authManager, h.siwcOAuthFactory
+	h.mu.Unlock()
+
+	target, okTarget := manager.GetByID(targetID)
+	if !okTarget || target == nil {
+		for _, auth := range manager.List() {
+			if auth.FileName == targetID {
+				target = auth
+				break
+			}
+		}
+	}
+	if target == nil || !siwcBindEligible(target) {
+		h.siwcCommitMu.Unlock()
+		return nil, nil, &codex.AuthServiceError{Code: "invalid_request", Message: "SIWC binding target is unavailable or not a file-backed Codex credential"}
+	}
+	path, diskMeta, errPath := resolveSIWCBindFile(cfg.AuthDir, authAttribute(target, "path"))
+	if errPath != nil {
+		h.siwcCommitMu.Unlock()
+		return nil, nil, &codex.AuthServiceError{Code: "invalid_request", Message: "SIWC binding target file is unavailable"}
+	}
+	targetEpoch := target.RegistrationEpoch
+	targetAccountID, _ := target.Metadata["account_id"].(string)
+	if strings.TrimSpace(targetAccountID) == "" {
+		targetAccountID, _ = diskMeta["account_id"].(string)
+	}
+	deviceID := ""
+	if section, okSection := diskMeta["siwc"].(map[string]any); okSection {
+		if existing, _ := section["device_id"].(string); codex.IsValidUUID(existing) {
+			deviceID = strings.ToLower(strings.TrimSpace(existing))
+		}
+	}
+	h.siwcCommitMu.Unlock()
+
+	if strings.TrimSpace(expectedAccountID) == "" {
+		expectedAccountID = strings.TrimSpace(targetAccountID)
+	}
+
+	siwcSession, errSession := codex.NewAuthServiceSIWCExchangeSession(deviceID, codex.SIWCRedirectURI, time.Now())
+	if errSession != nil {
+		return nil, nil, errSession
+	}
+
+	var siwcService siwcOAuthService = codex.NewCodexAuthWithProxyURL(cfg, effectiveProxyURL)
+	if factory != nil {
+		siwcService = factory(cfg, effectiveProxyURL)
+	}
+	authURL, errURL := siwcService.GenerateSIWCAuthURL(siwcSession.State, siwcSession.Nonce, siwcSession.DeviceID, siwcSession.RedirectURI, siwcSession.PKCE)
+	if errURL != nil {
+		return nil, nil, errURL
+	}
+
+	siwcReq := codex.AuthServiceRequest{
+		TaskID:            taskID,
+		Email:             email,
+		Password:          password,
+		MFASecret:         mfaSecret,
+		AuthURL:           authURL,
+		ProxyURL:          effectiveProxyURL,
+		WorkspacePolicy:   cfg.Codex.AuthService.EffectiveWorkspacePolicy(),
+		ExpectedAccountID: expectedAccountID,
+		AgentName:         agentName,
+		ExpiresAt:         siwcSession.ExpiresAt,
+	}
+
+	callbackRes, errAuth := runner.AuthenticateSIWC(ctx, siwcReq, siwcSession.State, siwcSession.RedirectURI, codex.AuthServiceOptions{
+		OnProgress: onProgress,
+	})
+	if errAuth != nil {
+		return nil, nil, errAuth
+	}
+
+	if onProgress != nil {
+		onProgress("exchanging_token")
+	}
+	tokenData, errExchange := siwcSession.Exchange(ctx, callbackRes.CallbackURL, func(exCtx context.Context, code, issuedClientID, redirectURI, devID string, pkce *codex.PKCECodes) (*codex.CodexSIWCTokenData, error) {
+		return siwcService.ExchangeSIWCCodeForTokens(exCtx, code, issuedClientID, redirectURI, devID, pkce)
+	}, time.Now())
+	if errExchange != nil {
+		return nil, callbackRes, errExchange
+	}
+
+	if onProgress != nil {
+		onProgress("verifying_identity")
+	}
+	verifyAccountID := expectedAccountID
+	if callbackRes.SelectedWorkspace != nil && strings.TrimSpace(callbackRes.SelectedWorkspace.ID) != "" {
+		verifyAccountID = strings.TrimSpace(callbackRes.SelectedWorkspace.ID)
+	}
+	var verifyHTTPClient *http.Client
+	if provider, okClient := siwcService.(interface{ HTTPClient() *http.Client }); okClient {
+		verifyHTTPClient = provider.HTTPClient()
+	}
+	verifyCtx, cancelVerify := context.WithTimeout(ctx, 30*time.Second)
+	_, errVerify := verifyCodexAuthServiceSIWCIDToken(verifyCtx, verifyHTTPClient, tokenData.IDToken, tokenData.ClientID, siwcSession.Nonce, email, verifyAccountID)
+	cancelVerify()
+	if errVerify != nil {
+		return nil, callbackRes, errVerify
+	}
+
+	if onProgress != nil {
+		onProgress("binding_siwc")
+	}
+	h.siwcCommitMu.Lock()
+	var persisted *coreauth.Auth
+	var errBind error
+	latestPath, _, errLatestPath := resolveSIWCBindFile(cfg.AuthDir, path)
+	if errLatestPath != nil || latestPath != path {
+		h.siwcCommitMu.Unlock()
+		return nil, callbackRes, &codex.AuthServiceError{Code: "invalid_request", Message: "SIWC binding target file changed or is no longer available"}
+	}
+	persisted, errBind = manager.BindCodexSIWC(ctx, target.ID, targetEpoch, targetAccountID, tokenData)
+	h.siwcCommitMu.Unlock()
+	if errBind != nil {
+		return nil, callbackRes, errBind
+	}
+
+	if persisted != nil {
+		h.mu.Lock()
+		hook := h.postAuthPersistHook
+		h.mu.Unlock()
+		if hook != nil {
+			if errHook := hook(context.Background(), persisted); errHook != nil {
+				log.Warn("SIWC binding saved via codex-auth-service but post-auth notification failed")
+			}
+		}
+	}
+	return tokenData, callbackRes, nil
+}
+
+type codexAuthServiceSIWCBindRequest struct {
+	Name          string `json:"name"`
+	TargetAuthID  string `json:"target_auth_id"`
+	AuthID        string `json:"auth_id"`
+	AuthIndex     string `json:"auth_index"`
+	Email         string `json:"email"`
+	Password      string `json:"password"`
+	MFASecret     string `json:"mfa_secret"`
+	AgentName     string `json:"agent_name"`
+	ProxyURL      string `json:"proxy_url"`
+	ProxyURLKebab string `json:"proxy-url"`
+}
+
+// StartCodexAuthServiceSIWCBind initiates an asynchronous browserless SIWC binding
+// for an existing file-backed Codex OAuth credential via codex-auth-service (POST /v2/siwc).
+func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
+	rawBody, errRead := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
+	if errRead != nil {
+		c.JSON(clienterror.HTTPStatusFromErrorOr(errRead, http.StatusBadRequest), gin.H{"error": "invalid request body"})
+		return
+	}
+	var req codexAuthServiceSIWCBindRequest
+	if errUnmarshal := json.Unmarshal(rawBody, &req); errUnmarshal != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON request body"})
+		return
+	}
+
+	baseCfg := h.configSnapshot()
+	if baseCfg == nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "configuration unavailable"})
+		return
+	}
+	authSvcCfg := baseCfg.Codex.AuthService
+	baseURL := authSvcCfg.EffectiveBaseURL()
+	if baseURL == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "codex auth-service base_url is not configured"})
+		return
+	}
+	serviceToken, errToken := authSvcCfg.ResolveServiceToken()
+	if errToken != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errToken.Error()})
+		return
+	}
+	if strings.TrimSpace(serviceToken) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "codex auth-service service_token is not configured"})
+		return
+	}
+
+	targetName := firstNonEmpty(strings.TrimSpace(req.Name), strings.TrimSpace(req.TargetAuthID), strings.TrimSpace(req.AuthID))
+	targetAuthIndex := strings.TrimSpace(req.AuthIndex)
+	if targetName == "" && targetAuthIndex == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name or auth_index is required"})
+		return
+	}
+
+	h.mu.Lock()
+	manager := h.authManager
+	h.mu.Unlock()
+	if manager == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "auth manager unavailable"})
+		return
+	}
+
+	target, okTarget := h.lookupAuthFile(targetName, targetAuthIndex)
+	if !okTarget || target == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "auth file not found"})
+		return
+	}
+	if !siwcBindEligible(target) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "SIWC binding requires a file-backed Codex OAuth credential"})
+		return
+	}
+	_, diskMeta, errPath := resolveSIWCBindFile(baseCfg.AuthDir, authAttribute(target, "path"))
+	if errPath != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "SIWC binding target is unavailable or invalid"})
+		return
+	}
+
+	email := strings.TrimSpace(req.Email)
+	if email == "" {
+		targetEmail, _ := authIdentityEmailAndAccountID(target)
+		if targetEmail == "" {
+			targetEmail, _ = diskMeta["email"].(string)
+		}
+		email = strings.TrimSpace(targetEmail)
+	}
+	if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
+		return
+	}
+	if req.Password == "" || len(req.Password) > 4096 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
+		return
+	}
+	if _, errMFA := codex.NormalizeAuthServiceMFASecret(req.MFASecret); errMFA != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMFA.Error()})
+		return
+	}
+	agentName, errAgent := codex.ValidateAuthServiceAgentName(req.AgentName)
+	if errAgent != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errAgent.Error()})
+		return
+	}
+
+	rawProxySnake := strings.TrimSpace(req.ProxyURL)
+	rawProxyKebab := strings.TrimSpace(req.ProxyURLKebab)
+	if rawProxySnake != "" && rawProxyKebab != "" && rawProxySnake != rawProxyKebab {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+		return
+	}
+	rawSessionProxy := rawProxySnake
+	if rawSessionProxy == "" {
+		rawSessionProxy = rawProxyKebab
+	}
+	sessionProxyURL, errProxy := validateOAuthSessionProxyURL(rawSessionProxy)
+	if errProxy != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+		return
+	}
+
+	credProxyURL, errCredProxy := resolveSIWCBindProxyURL(target, diskMeta)
+	if errCredProxy != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "SIWC binding target has invalid proxy_url"})
+		return
+	}
+
+	effectiveProxyURL := ""
+	proxyMode := "direct"
+	if sessionProxyURL != "" {
+		effectiveProxyURL = sessionProxyURL
+		proxyMode = "session_proxy"
+	} else if credProxyURL != "" {
+		effectiveProxyURL = credProxyURL
+		proxyMode = "credential_proxy"
+	} else if globalProxy := strings.TrimSpace(baseCfg.ProxyURL); globalProxy != "" {
+		effectiveProxyURL = globalProxy
+		proxyMode = "global_proxy"
+	}
+	if effectiveProxyURL != "" {
+		if _, errResolved := codex.ResolveAuthServiceProxy(effectiveProxyURL, nil); errResolved != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "configured proxy URL is unsupported by codex-auth-service"})
+			return
+		}
+	}
+
+	runner, errRunner := newCodexAuthServiceRunner(baseURL, serviceToken)
+	if errRunner != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errRunner.Error()})
+		return
+	}
+
+	state, errState := codex.GenerateAuthServiceState()
+	if errState != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate oauth session state"})
+		return
+	}
+	taskID := strings.ToLower(uuid.NewString())
+	targetAccountID, _ := target.Metadata["account_id"].(string)
+	if strings.TrimSpace(targetAccountID) == "" {
+		targetAccountID, _ = diskMeta["account_id"].(string)
+	}
+
+	RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
+	oauthSessions.SetStage(state, "authorizing")
+	oauthSessions.MergeDetail(state, map[string]any{
+		"task_id":    taskID,
+		"proxy_mode": proxyMode,
+		"flow":       "siwc_bind",
+		"email":      email,
+		"account_id": strings.TrimSpace(targetAccountID),
+	})
+
+	bgCtx := PopulateAuthContext(context.Background(), c)
+	targetID := target.ID
+	oauthCfg := h.oauthConfigWithProxy(effectiveProxyURL)
+
+	go func() {
+		runCtx, cancelRun := context.WithCancel(bgCtx)
+		defer cancelRun()
+		go watchOAuthSessionCancel(runCtx, cancelRun, state, "codex")
+
+		tokenData, callbackRes, errBind := h.executeCodexAuthServiceSIWCBind(
+			runCtx,
+			runner,
+			oauthCfg,
+			targetID,
+			strings.TrimSpace(targetAccountID),
+			email,
+			req.Password,
+			req.MFASecret,
+			agentName,
+			effectiveProxyURL,
+			taskID,
+			func(stage string) {
+				oauthSessions.SetStage(state, stage)
+			},
+		)
+		if errBind != nil {
+			if !IsOAuthSessionPending(state, "codex") {
+				_ = runner.CancelTask(context.Background(), taskID)
+				return
+			}
+			msg, detail := formatCodexAuthServiceError(errBind, proxyMode, effectiveProxyURL)
+			log.Warnf("codex auth-service SIWC bind failed (task_id=%s target=%s): %s", taskID, targetID, msg)
+			oauthSessions.SetErrorWithDetail(state, msg, detail)
+			return
+		}
+		if !IsOAuthSessionPending(state, "codex") {
+			return
+		}
+		detail := map[string]any{
+			"siwc_bound":     true,
+			"siwc_client_id": tokenData.ClientID,
+		}
+		if callbackRes != nil && callbackRes.SelectedWorkspace != nil {
+			detail["selected_workspace"] = callbackRes.SelectedWorkspace
+			detail["selection_reason"] = callbackRes.SelectionReason
+			detail["candidate_count"] = callbackRes.CandidateCount
+		}
+		oauthSessions.MergeDetail(state, detail)
+		CompleteOAuthSessionWithAuth(state, targetID)
+		log.Infof("codex auth-service SIWC bind succeeded (task_id=%s target=%s client_id=%s)", taskID, targetID, tokenData.ClientID)
+	}()
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     "ok",
+		"state":      state,
+		"task_id":    taskID,
+		"auth_id":    targetID,
+		"stage":      "authorizing",
+		"proxy_mode": proxyMode,
+		"flow":       "siwc_bind",
+	})
+}

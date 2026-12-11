@@ -1449,11 +1449,29 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 		return
 	}
 	if session.Status != "" {
-		c.JSON(http.StatusOK, gin.H{"status": "error", "error": session.Status})
+		resp := gin.H{"status": "error", "error": session.Status}
+		if session.Stage != "" {
+			resp["stage"] = session.Stage
+		}
+		for _, k := range []string{"task_id", "proxy_mode", "error_code", "error_stage", "retryable", "retry_after"} {
+			if v, exists := session.Detail[k]; exists {
+				resp[k] = v
+			}
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 	if session.Committing || session.SIWCCommitting {
-		c.JSON(http.StatusOK, gin.H{"status": "wait"})
+		resp := gin.H{"status": "wait"}
+		if session.Stage != "" {
+			resp["stage"] = session.Stage
+		}
+		for _, k := range []string{"task_id", "proxy_mode"} {
+			if v, exists := session.Detail[k]; exists {
+				resp[k] = v
+			}
+		}
+		c.JSON(http.StatusOK, resp)
 		return
 	}
 	provider := session.Provider
@@ -1568,7 +1586,16 @@ func (h *Handler) GetAuthStatus(c *gin.Context) {
 			}
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{"status": "wait"})
+	resp := gin.H{"status": "wait"}
+	if session.Stage != "" {
+		resp["stage"] = session.Stage
+	}
+	for _, k := range []string{"task_id", "proxy_mode"} {
+		if v, exists := session.Detail[k]; exists {
+			resp[k] = v
+		}
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, session oauthSession) {
@@ -1623,6 +1650,11 @@ func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, sessio
 		}
 		if session.VerifyError != "" {
 			resp["verification_error"] = session.VerifyError
+		}
+	}
+	for _, k := range []string{"task_id", "proxy_mode", "flow", "email", "account_id", "plan_type", "selected_workspace", "selection_reason", "candidate_count", "siwc_bound", "siwc_client_id", "siwc_error"} {
+		if v, exists := session.Detail[k]; exists {
+			resp[k] = v
 		}
 	}
 	c.JSON(http.StatusOK, resp)

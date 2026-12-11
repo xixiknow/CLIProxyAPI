@@ -16,9 +16,21 @@ func TestInjectManagementSIWCControls(t *testing.T) {
 	if !strings.Contains(got, managementSIWCUIScriptMarker) {
 		t.Fatal("injected HTML missing SIWC script marker")
 	}
-	if !strings.Contains(got, "allow-siwc-for-codex-clients") || !strings.Contains(got, "estimate-siwc-cache-write-tokens") {
-		t.Fatal("injected HTML missing SIWC config field names")
+	for _, want := range []string{
+		"allow-siwc-for-codex-clients",
+		"estimate-siwc-cache-write-tokens",
+		"cfg-field-codexResponseSteering",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("injected HTML missing %q", want)
+		}
 	}
+	for _, forbidden := range []string{"position:fixed", "siwc-fab"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("injected SIWC UI must not use floating button %q", forbidden)
+		}
+	}
+
 	headOpenIdx := strings.Index(got, "<head>")
 	scriptIdx := strings.Index(got, managementSIWCUIScriptMarker)
 	appScriptIdx := strings.Index(got, `var s="</head>";`)
@@ -37,7 +49,7 @@ func TestServeManagementControlPanelIncludesSIWCToggles(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
 	staticDir := t.TempDir()
 	t.Setenv("MANAGEMENT_STATIC_PATH", staticDir)
-	if err := os.WriteFile(filepath.Join(staticDir, "management.html"), []byte("<html><body><div>management app</div></body></html>"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(staticDir, "management.html"), []byte("<html><head></head><body><div>management app</div></body></html>"), 0o600); err != nil {
 		t.Fatalf("failed to write management asset: %v", err)
 	}
 

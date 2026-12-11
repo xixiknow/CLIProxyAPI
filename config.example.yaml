@@ -1345,6 +1345,14 @@ oauth:
       # when upstream reports 0 (30m TTL, 1024-token threshold, 128-token block alignment).
       estimate-siwc-cache-write-tokens: false
 
+      # External codex-auth-service (Callback v2) integration for browserless Codex OAuth login.
+      # When logging in without a proxy, codex-auth-service must be started with AUTH_ALLOW_DIRECT=true.
+      # auth-service:
+      #   base-url: "http://127.0.0.1:8788"
+      #   service-token: ""
+      #   service-token-file: ""
+      #   workspace-policy: "auto"
+
       # Default headers for Codex OAuth model requests.
       # These are used only for file-backed/OAuth Codex requests when the client
       # does not send the header. `user-agent` applies to HTTP and websocket requests;
