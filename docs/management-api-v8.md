@@ -181,6 +181,7 @@ retain the corresponding business operation's fields.
 | `/observability/usage/queue` | GET | Get queued usage events. |
 | `/credentials` | GET, POST, DELETE | List, upload, or delete credential files. |
 | `/credentials/models` | GET | Get credential models. |
+| `/credentials/charges` | GET | Get the latest 32 execution cost snapshots for one credential by `name` or `auth_index`, newest recorded first. |
 | `/credentials/download` | GET | Download a credential file. |
 | `/credentials/status` | PATCH | Change credential status. |
 | `/credentials/fields` | PATCH | Change credential fields. |
@@ -198,6 +199,30 @@ retain the corresponding business operation's fields.
 | `/plugins/store` | GET | List the plugin store (supports optional `?refresh=true` to bypass cached release checks). |
 | `/plugins/store/<id>/install` | POST | Install or update a plugin. |
 | `/plugins/<id>/quota` | GET, POST, DELETE | Read, fetch, or reset plugin quota. |
+
+## Credential cost estimates
+
+`GET /credentials` includes `usage_summary` when a credential has recorded usage.
+For each window, `cost_usd` is the sum of `input_cost_usd`, `output_cost_usd`,
+`cache_read_cost_usd`, `cache_creation_cost_usd`, and any `legacy_cost_usd`
+carried over without a breakdown. Reasoning is included in output. These
+estimates do not represent subscription charges or consume provider quotas.
+`reported_cost_usd` is a separate subtotal covering only `reported_requests`
+for which the upstream supplied a cost. Do not add it to the estimate.
+
+`GET /credentials/charges?name=example.json` returns a `charges` array with
+the model, service tier, token counts, price source and amounts at execution
+time. Entries with missing prices or inconsistent usage count toward
+`unpriced_requests`. The latest 32 records per credential also form the
+duplicate detection window for nonempty execution IDs. Price updates never
+recalculate older entries.
+
+The longest matching `model-pricing` override (USD per million tokens) wins.
+Otherwise the server uses `models.pricing-catalog` (LiteLLM JSON in USD per
+token), then built-in rates for missing models. The default feed is refreshed
+at startup and every three hours. Failed refreshes keep the last valid
+in-memory prices. With `--local-model`, specify an absolute file path to
+refresh locally, or leave the source empty for embedded rates only.
 
 ## OAuth
 

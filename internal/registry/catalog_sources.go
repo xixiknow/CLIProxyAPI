@@ -655,6 +655,7 @@ func configureCatalogs(ctx context.Context, sources CatalogSources, local, home 
 	generalCatalogUpdater.configureWithProxy(ctx, sources.Catalog, proxyURL)
 	codexCatalogUpdater.configureWithProxy(ctx, sources.CodexCatalog, proxyURL)
 	devinCatalogUpdater.configureWithProxy(ctx, sources.DevinCatalog, proxyURL)
+	pricingCatalogUpdater.configureWithProxy(ctx, sources.PricingCatalog, proxyURL)
 }
 
 func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSources {
@@ -670,7 +671,11 @@ func effectiveCatalogSources(sources CatalogSources, local, home bool) CatalogSo
 		general = "disabled"
 		devin = "disabled"
 	}
-	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), DevinCatalog: devin}
+	pricing := selectSource(sources.PricingCatalog)
+	if home && sources.PricingCatalog == "" {
+		pricing = embeddedCatalogSource
+	}
+	return CatalogSources{Catalog: general, CodexCatalog: selectSource(sources.CodexCatalog), DevinCatalog: devin, PricingCatalog: pricing}
 }
 
 func validateDevinCatalogBytes(data []byte) error {

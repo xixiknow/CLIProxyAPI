@@ -19,6 +19,22 @@ models:
   catalog: ""
   codex-catalog: ""
   devin-catalog: ""
+  # Optional LiteLLM token price JSON (USD per token). Defaults to the
+  # Wei-Shaw/model-price-repo feed, with embedded rates for offline use.
+  pricing-catalog: ""
+
+# Optional replacements in USD per MILLION tokens. Longest prefix wins.
+# All four rates replace the catalog entry; omitted rates are zero.
+# model-pricing:
+#   my-model:
+#     input: 2.5
+#     output: 15
+#     cache-read: 0.25
+#     cache-creation: 3.125
+#     cache-creation-1h: 5
+#     long-context-threshold: 272000
+#     long-context-input-multiplier: 2
+#     long-context-output-multiplier: 1.5
 
 # Listener, TLS, network discovery, and server operation.
 server:

@@ -18,7 +18,8 @@ import (
 )
 
 const (
-	ledgerSchemaVersion = 1
+	ledgerSchemaVersion = 2
+	recentLimit         = 32
 	ledgerFilename      = ".usage-ledger.json"
 	retentionHours      = 168 // 7 days
 	defaultFlushDelay   = 5 * time.Second
@@ -26,6 +27,7 @@ const (
 
 // HourlyBucket holds aggregated usage statistics for one UTC hour.
 type HourlyBucket struct {
+	CostBreakdown
 	HourUnix            int64   `json:"h"`
 	Requests            int64   `json:"req"`
 	Success             int64   `json:"ok"`
@@ -44,6 +46,8 @@ type HourlyBucket struct {
 
 // AccountLedger stores persistent lifetime totals and rolling 7-day hourly buckets for one credential.
 type AccountLedger struct {
+	LifetimeCosts    CostBreakdown  `json:"lifetime_costs"`
+	Recent           []Charge       `json:"recent,omitempty"`
 	LifetimeRequests int64          `json:"lifetime_requests"`
 	LifetimeSuccess  int64          `json:"lifetime_success"`
 	LifetimeFailed   int64          `json:"lifetime_failed"`
@@ -58,6 +62,7 @@ type AccountLedger struct {
 
 // WindowUsageSummary is a serialized usage window summary returned by management APIs.
 type WindowUsageSummary struct {
+	CostBreakdown
 	Requests            int64   `json:"requests"`
 	Success             int64   `json:"success"`
 	Failed              int64   `json:"failed"`
@@ -80,6 +85,7 @@ type ErrorBreakdown struct {
 
 // FiveHourWindowSummary captures usage and USD spend for a single 5-hour quota window.
 type FiveHourWindowSummary struct {
+	CostBreakdown
 	StartAt        string  `json:"start_at"`
 	EndAt          string  `json:"end_at"`
 	Requests       int64   `json:"requests"`
@@ -215,12 +221,7 @@ func (l *Ledger) HandleUsage(_ context.Context, record coreusage.Record) {
 	ts = ts.UTC()
 	hourUnix := ts.Truncate(time.Hour).Unix()
 
-	uncachedIn, cacheRead, cacheCreate, outTok, totalTok := extractTokens(record.Detail)
-	model := strings.TrimSpace(record.ResponseModel)
-	if model == "" {
-		model = strings.TrimSpace(record.Model)
-	}
-	costUSD := l.prices.EstimateCostUSD(model, uncachedIn, cacheRead, cacheCreate, outTok)
+	charge := l.prices.charge(record, ts)
 
 	l.mu.Lock()
 	acc := l.accounts[key]
@@ -228,6 +229,19 @@ func (l *Ledger) HandleUsage(_ context.Context, record coreusage.Record) {
 		acc = &AccountLedger{}
 		l.accounts[key] = acc
 	}
+	if charge.RequestID != "" {
+		for _, prev := range acc.Recent {
+			if prev.RequestID == charge.RequestID {
+				l.mu.Unlock()
+				return
+			}
+		}
+	}
+	if len(acc.Recent) >= recentLimit {
+		copy(acc.Recent, acc.Recent[len(acc.Recent)-recentLimit+1:])
+		acc.Recent = acc.Recent[:recentLimit-1]
+	}
+	acc.Recent = append(acc.Recent, charge)
 	acc.LifetimeRequests++
 	if record.Failed {
 		acc.LifetimeFailed++
@@ -235,8 +249,9 @@ func (l *Ledger) HandleUsage(_ context.Context, record coreusage.Record) {
 	} else {
 		acc.LifetimeSuccess++
 	}
-	acc.LifetimeTokens += totalTok
-	acc.LifetimeCostUSD = roundUSD(acc.LifetimeCostUSD + costUSD)
+	acc.LifetimeTokens += charge.Tokens
+	acc.LifetimeCosts.add(charge.CostBreakdown)
+	acc.LifetimeCostUSD = acc.LifetimeCosts.total()
 
 	bucket := findOrAppendBucket(acc, hourUnix)
 	bucket.Requests++
@@ -246,12 +261,13 @@ func (l *Ledger) HandleUsage(_ context.Context, record coreusage.Record) {
 	} else {
 		bucket.Success++
 	}
-	bucket.InputTokens += uncachedIn
-	bucket.OutputTokens += outTok
-	bucket.CacheReadTokens += cacheRead
-	bucket.CacheCreationTokens += cacheCreate
-	bucket.TotalTokens += totalTok
-	bucket.CostUSD = roundUSD(bucket.CostUSD + costUSD)
+	bucket.InputTokens += charge.Input
+	bucket.OutputTokens += charge.Output
+	bucket.CacheReadTokens += charge.Read
+	bucket.CacheCreationTokens += charge.Write
+	bucket.TotalTokens += charge.Tokens
+	bucket.CostBreakdown.add(charge.CostBreakdown)
+	bucket.CostUSD = bucket.CostBreakdown.total()
 
 	cutoff := ts.Truncate(time.Hour).Add(-retentionHours * time.Hour).Unix()
 	pruneAccountBuckets(acc, cutoff)
@@ -363,6 +379,7 @@ func (l *Ledger) SummaryForAuthWithOptions(authID, authIndex string, now time.Ti
 			slotEnd := curEnd.Add(-time.Duration(i) * slotDuration)
 			slotStart := slotEnd.Add(-slotDuration)
 			fiveHourWindows = append(fiveHourWindows, FiveHourWindowSummary{
+				CostBreakdown:  agg.CostBreakdown,
 				StartAt:        slotStart.Format(time.RFC3339),
 				EndAt:          slotEnd.Format(time.RFC3339),
 				Requests:       agg.Requests,
@@ -377,11 +394,12 @@ func (l *Ledger) SummaryForAuthWithOptions(authID, authIndex string, now time.Ti
 	}
 
 	lifetime := WindowUsageSummary{
-		Requests:    cp.LifetimeRequests,
-		Success:     cp.LifetimeSuccess,
-		Failed:      cp.LifetimeFailed,
-		TotalTokens: cp.LifetimeTokens,
-		CostUSD:     roundUSD(cp.LifetimeCostUSD),
+		CostBreakdown: cp.LifetimeCosts,
+		Requests:      cp.LifetimeRequests,
+		Success:       cp.LifetimeSuccess,
+		Failed:        cp.LifetimeFailed,
+		TotalTokens:   cp.LifetimeTokens,
+		CostUSD:       roundUSD(cp.LifetimeCostUSD),
 	}
 	finalizeWindow(&lifetime)
 
@@ -410,10 +428,12 @@ func (l *Ledger) SummaryForAuthWithOptions(authID, authIndex string, now time.Ti
 }
 
 // Flush immediately persists pending ledger changes to disk.
-func (l *Ledger) Flush() error {
+func (l *Ledger) Flush() (err error) {
 	if l == nil || l.filePath == "" {
 		return nil
 	}
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
 	l.mu.Lock()
 	if !l.dirty {
 		l.mu.Unlock()
@@ -431,6 +451,7 @@ func (l *Ledger) Flush() error {
 		}
 		pruneAccountBuckets(acc, cutoff)
 		cp := *acc
+		cp.Recent = append([]Charge(nil), acc.Recent...)
 		if len(acc.Buckets) > 0 {
 			cp.Buckets = make([]HourlyBucket, len(acc.Buckets))
 			copy(cp.Buckets, acc.Buckets)
@@ -439,6 +460,13 @@ func (l *Ledger) Flush() error {
 	}
 	l.dirty = false
 	l.mu.Unlock()
+	defer func() {
+		if err != nil {
+			l.mu.Lock()
+			l.dirty = true
+			l.mu.Unlock()
+		}
+	}()
 
 	raw, errMarshal := json.Marshal(snapshot)
 	if errMarshal != nil {
@@ -531,6 +559,12 @@ func (l *Ledger) loadFromDisk() {
 		if acc == nil || strings.TrimSpace(id) == "" {
 			continue
 		}
+		if loaded.Version < 2 {
+			acc.LifetimeCosts.LegacyUSD = acc.LifetimeCostUSD
+			for i := range acc.Buckets {
+				acc.Buckets[i].LegacyUSD = acc.Buckets[i].CostUSD
+			}
+		}
 		sort.Slice(acc.Buckets, func(i, j int) bool {
 			return acc.Buckets[i].HourUnix < acc.Buckets[j].HourUnix
 		})
@@ -547,30 +581,22 @@ func (l *Ledger) now() time.Time {
 	return time.Now()
 }
 
-func extractTokens(d coreusage.Detail) (uncachedIn, cacheRead, cacheCreate, output, total int64) {
-	if d.TokenBreakdown.Valid() {
-		uncachedIn = d.TokenBreakdown.Input.UncachedTokens
-		cacheRead = d.TokenBreakdown.Input.CacheReadTokens
-		cacheCreate = d.TokenBreakdown.Input.CacheWriteTokens
-		output = d.TokenBreakdown.Output.TotalTokens
-		total = d.TokenBreakdown.TotalTokens
-		return
+// RecentCharges returns newest entries first without exposing ledger storage.
+func (l *Ledger) RecentCharges(id, index string) []Charge {
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	acc := l.accounts[strings.TrimSpace(id)]
+	if acc == nil && index != "" {
+		acc = l.accounts[index]
 	}
-	cacheRead = d.CacheReadTokens
-	if cacheRead == 0 && d.CachedTokens > 0 {
-		cacheRead = d.CachedTokens
+	if acc == nil {
+		return []Charge{}
 	}
-	cacheCreate = d.CacheCreationTokens
-	uncachedIn = d.InputTokens - cacheRead - cacheCreate
-	if uncachedIn < 0 {
-		uncachedIn = d.InputTokens
+	entries := make([]Charge, len(acc.Recent))
+	for i, v := range acc.Recent {
+		entries[len(entries)-1-i] = v
 	}
-	output = d.OutputTokens + d.ReasoningTokens
-	total = d.TotalTokens
-	if total == 0 {
-		total = uncachedIn + cacheRead + cacheCreate + output
-	}
-	return
+	return entries
 }
 
 func findOrAppendBucket(acc *AccountLedger, hourUnix int64) *HourlyBucket {
@@ -617,18 +643,19 @@ func addBucket(dst *WindowUsageSummary, b HourlyBucket) {
 	dst.CacheReadTokens += b.CacheReadTokens
 	dst.CacheCreationTokens += b.CacheCreationTokens
 	dst.TotalTokens += b.TotalTokens
-	dst.CostUSD = roundUSD(dst.CostUSD + b.CostUSD)
+	dst.CostBreakdown.add(b.CostBreakdown)
+	dst.CostUSD = dst.CostBreakdown.total()
 }
 
 func finalizeWindow(w *WindowUsageSummary) {
 	w.CostUSD = roundUSD(w.CostUSD)
 	if w.Requests > 0 && w.CostUSD > 0 {
-		w.CostPerRequest = math.Round((w.CostUSD/float64(w.Requests))*100000) / 100000
+		w.CostPerRequest = math.Round((w.CostUSD/float64(w.Requests))*1e12) / 1e12
 	}
 }
 
 func roundUSD(v float64) float64 {
-	return math.Round(v*1_000_000) / 1_000_000
+	return math.Round(v*1e12) / 1e12
 }
 
 func recordErrorStatus(e429, e401, e403, e5xx *int64, status int) {

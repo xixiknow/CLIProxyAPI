@@ -838,6 +838,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
   function formatUSD(v) {
     var n = Number(v || 0);
     if (!isFinite(n) || n <= 0) return '$0.00';
+    if (n < 0.0001) return '$' + Number(n.toPrecision(4)).toFixed(12).replace(/0+$/, '');
     if (n < 0.01) return '$' + n.toFixed(4);
     if (n < 10) return '$' + n.toFixed(2);
     return '$' + n.toFixed(1);
@@ -1335,6 +1336,36 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       state.batchBusy = false;
       renderAll();
     });
+  }
+
+  function chargeParts(w) {
+    function usd(n) {
+      return '$' + Number(n || 0).toFixed(12).replace(/\.?0+$/, '');
+    }
+    return '输入 ' + usd(w.input_cost_usd) + ' · 输出 ' + usd(w.output_cost_usd) +
+      ' · 缓存读 ' + usd(w.cache_read_cost_usd) + ' · 缓存写 ' + usd(w.cache_creation_cost_usd) +
+      (w.legacy_cost_usd ? ' · 旧账 ' + usd(w.legacy_cost_usd) : '') +
+      (w.reported_requests ? ' · 上游报告 ' + usd(w.reported_cost_usd) + '（' + Number(w.reported_requests) + ' 次）' : '') +
+      (w.unpriced_requests ? ' · 未计价 ' + Number(w.unpriced_requests) + ' 次' : '');
+  }
+
+  function openCharges(f) {
+    var modal = {type: 'charges', file: f, loading: true, charges: []};
+    state.modal = modal;
+    renderModal();
+    var query = f.auth_index ? 'auth_index=' + encodeURIComponent(f.auth_index) : 'name=' + encodeURIComponent(f.name);
+    rawFetch('/v8/management/credentials/charges?' + query, {headers: {Accept: 'application/json'}})
+      .then(function (resp) {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.json();
+      }).then(function (data) {
+        modal.charges = Array.isArray(data.charges) ? data.charges : [];
+      }).catch(function (err) {
+        modal.error = err.message || '获取明细失败';
+      }).finally(function () {
+        modal.loading = false;
+        if (state.modal === modal) renderModal();
+      });
   }
 
   function openModelsModal(f) {
@@ -2847,12 +2878,15 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         ['累计', us.lifetime]
       ];
       usageTableHtml = '<table class="cpa-afl-usage-tbl cpa-afl-mono">' +
-        '<thead><tr><th>窗口</th><th>请求</th><th>Tokens</th><th>花费</th></tr></thead><tbody>' +
+        '<thead><tr><th>窗口</th><th>请求</th><th>Tokens</th><th>预估花费</th></tr></thead><tbody>' +
         rows.map(function (r) {
           var w = r[1] || {};
-          return '<tr><td>' + r[0] + '</td><td>' + Number(w.requests || 0) + '</td><td>' + formatTokensShort(w.total_tokens || 0) + '</td><td><strong>' + formatUSD(w.cost_usd || 0) + '</strong></td></tr>';
+          return '<tr title="' + escapeHtml(chargeParts(w)) + '"><td>' + r[0] + '</td><td>' + Number(w.requests || 0) + '</td><td>' + formatTokensShort(w.total_tokens || 0) + '</td><td><strong>' + formatUSD(w.cost_usd || 0) + '</strong>' +
+            (w.unpriced_requests ? '<div>未计价 ' + Number(w.unpriced_requests) + ' 次</div>' : '') + '</td></tr>';
         }).join('') +
         '</tbody></table>';
+      usageTableHtml += '<div style="font-size:11px">今日：' + chargeParts(us.today || {}) + '</div>' +
+        '<button type="button" class="cpa-afl-mini-btn" data-afl-act="charges" data-key="' + escapeHtml(key) + '">查看近期费用明细</button>';
       if (typeof us.cache_hit_rate === 'number') {
         usageTableHtml += '<div style="font-size:11.5px;color:var(--text-secondary,#4d4c52);">今日缓存命中率：<strong class="cpa-afl-mono">' + us.cache_hit_rate.toFixed(1) + '%</strong></div>';
       }
@@ -3348,7 +3382,24 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var body = '';
     var foot = '<button type="button" class="cpa-afl-btn" data-afl-modal-close="1">关闭</button>';
 
-    if (m.type === 'models') {
+    if (m.type === 'charges') {
+      title = '费用明细 · 最近 32 笔';
+      var sources = {catalog: '更新价', embedded: '内置价', config: '自定义价', missing_price: '缺少价格', incomplete_usage: '用量不完整', invalid_price: '价格异常', no_usage: '无用量'};
+      if (m.loading) body = '正在加载明细…';
+      else if (m.error) body = escapeHtml(m.error);
+      else if (!m.charges.length) body = '旧账只有汇总金额，新请求将显示在这里。';
+      else body = m.charges.map(function (v) {
+        var label = [v.model, v.tier, sources[v.source] || v.source];
+        if (v.long_context) label.push('长上下文');
+        if (v.failed) label.push('失败');
+        return '<div style="padding:8px 0;border-bottom:1px solid var(--border-color,#ddd);overflow-wrap:anywhere;">' +
+          '<strong>' + (v.unpriced_requests ? '未计价' : formatUSD(v.cost_usd)) + '</strong> · ' + escapeHtml(label.join(' · ')) +
+          '<div>' + escapeHtml(new Date(v.requested_at).toLocaleString()) + ' · ' + Number(v.total_tokens) + ' Tokens</div>' +
+          '<div>输入 ' + Number(v.input_tokens) + ' · 输出 ' + Number(v.output_tokens) +
+          '（含推理 ' + Number(v.reasoning_tokens || 0) + '） · 缓存读 ' + Number(v.cache_read_tokens) + ' · 写 ' + Number(v.cache_creation_tokens) + '</div>' +
+          '<div>' + chargeParts(v) + '</div></div>';
+      }).join('');
+    } else if (m.type === 'models') {
       title = '支持模型列表';
       if (m.loading) {
         body = '<div style="color:var(--text-tertiary,#6a6970);">正在加载模型列表...</div>';
@@ -3732,6 +3783,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         if (act === 'toggle') toggleEnableFile(f);
         else if (act === 'verify') verifyLivenessFile(f);
         else if (act === 'models') openModelsModal(f);
+        else if (act === 'charges') openCharges(f);
         else if (act === 'edit') openEditModal(f);
         else if (act === 'refresh') manualRefreshFile(f);
         else if (act === 'reset-cd') resetCooldownFile(f);

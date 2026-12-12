@@ -336,6 +336,26 @@ func (h *Handler) lookupAuthFile(name string, authIndex string) (*coreauth.Auth,
 	return nil, false
 }
 
+// GetCredentialChargesV8 reads one credential's bounded cost history on demand.
+func (h *Handler) GetCredentialChargesV8(c *gin.Context) {
+	name, index := strings.TrimSpace(c.Query("name")), strings.TrimSpace(c.Query("auth_index"))
+	if name == "" && index == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "name or auth_index required"})
+		return
+	}
+	auth, ok := h.lookupAuthFile(name, index)
+	if !ok || auth == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "credential not found"})
+		return
+	}
+	ledger := usageledger.Global()
+	if ledger == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "usage ledger unavailable"})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"charges": ledger.RecentCharges(auth.ID, lockedAuthIndex(auth))})
+}
+
 // GetAuthFileModels returns the models supported by a specific auth file
 func (h *Handler) GetAuthFileModels(c *gin.Context) {
 	name := c.Query("name")
