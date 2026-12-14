@@ -9,7 +9,6 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/registry"
-	coreusage "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/usage"
 )
 
 type priceRule struct {
@@ -194,23 +193,4 @@ func ratesFor(price registry.TokenPrice, tier string, prompt int64) (registry.To
 	rate.Write1h *= scale
 	rate.Write12h *= scale
 	return rate, long
-}
-
-// EstimateDiagnosticCost reports whether the model has a known price.
-func EstimateDiagnosticCost(overrides map[string]config.ModelPriceConfig, model string, input, cached, output int64) (float64, bool) {
-	if input < 0 || output < 0 || cached < 0 || cached > input {
-		return 0, false
-	}
-	c := newPriceCatalog()
-	c.setOverrides(overrides)
-	if input == 0 && output == 0 {
-		_, _, ok := c.lookup(model)
-		return 0, ok
-	}
-	ch := c.charge(coreusage.Record{
-		Provider: "openai",
-		Model:    model,
-		Detail:   coreusage.Detail{InputTokens: input, CachedTokens: cached, OutputTokens: output},
-	}, time.Time{})
-	return ch.CostUSD, ch.Unpriced == 0
 }

@@ -1596,24 +1596,3 @@ plugins:
 #     switch-project: true
 #     switch-preview-model: true
 # antigravity-credits moved to oauth.providers.antigravity.antigravity-credits.
-
-# Optional diagnostics. Apply cmd/smartops-migrate with CPA_SMARTOPS_DATABASE_URL first.
-# Service configuration takes effect on restart. Scheduled runs require explicit opt-in.
-smart-ops:
-  enabled: false
-  intelligence:
-    enabled: false
-    max-samples: 8
-    history-retention-days: 7
-    max-results-per-account: 100
-  scheduler:
-    enabled: false
-    workers: 4
-    max-parallel-per-account: 2
-    daily-call-limit: 100
-    timezone: UTC
-  showcase:
-    enabled: false
-    api-enabled: false
-    max-items-per-group: 20
-    retention-days: 7

@@ -18,7 +18,6 @@ import (
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginhost"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/pluginstore"
-	"github.com/router-for-me/CLIProxyAPI/v8/internal/proxypool"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/usageledger"
 	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
@@ -68,10 +67,6 @@ type Handler struct {
 	v8AuthUploadMu          sync.Mutex
 	pluginLoginSaveMu       sync.Mutex
 	authServiceMaintainer   *codexAuthServiceMaintainer
-	proxyPoolMu             sync.Mutex
-	proxyPool               *proxypool.Service
-	proxyPoolPath           string
-	proxyPoolInjected       bool
 }
 
 type configReloadSnapshot struct {
