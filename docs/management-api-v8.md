@@ -385,6 +385,27 @@ Parameter rules and response semantics:
   binding; subsequent requests for released sessions re-select under current
   priorities.
 
+## Proxy IP pool management
+
+Manage reusable outbound proxy records persisted in `<auth-dir>/proxies.json` (`0600` permissions):
+
+| Path | Methods | Description |
+| --- | --- | --- |
+| `/proxies` | GET, POST | Paginated proxy list (with `summary`, `account_count`, and redacted `display_url`) or create a proxy. |
+| `/proxies/options` | GET | Lightweight active-proxy list for searchable dropdown selectors (sorted by `name ASC, id ASC`). |
+| `/proxies/:id` | GET, PUT, DELETE | Read, partially update (tri-state `password`/`expires_at`/`backup_proxy_id`), or delete a proxy (`409` if bound unless `?force=true`). |
+| `/proxies/:id/test` | POST | Probe proxy connectivity, latency (ms), exit IP, and geo metadata. |
+| `/proxies/:id/accounts` | GET | List credentials currently bound to this proxy. |
+| `/proxies/:id/set-global` | POST | Set this active proxy as `requests.proxy-url` and trigger hot-reload. |
+| `/proxies/batch` | POST | Batch create proxies from structured entries or newline-separated URIs. |
+| `/proxies/batch-delete` | POST | Batch delete proxies (respects `force` for bound proxies). |
+| `/proxies/batch-test` | POST | Concurrently probe up to 50 proxies (bounded 5 in-flight, 30s deadline). |
+| `/proxies/import` | POST | Import Sub2API-compatible migration JSON (`exported_at`, `proxies`, `accounts`) with deduplication and backup-name resolution. |
+| `/proxies/export` | GET | Export selected (`?ids=...`) or filtered proxies in Sub2API-compatible migration JSON format. |
+
+List, detail, and option responses never expose plaintext proxy passwords (`has_password` + masked `display_url` only).
+`POST /v8/management/oauth/auth-url` also accepts `proxy_id` in the JSON body (mutually exclusive with `proxy_url`), resolving the active pool proxy server-side and binding both `proxy_url` and `proxy_id` to the newly created credential.
+
 ## v0 compatibility
 
 The `/v0/management` endpoints keep their original paths and payloads. In
@@ -408,3 +429,41 @@ accepts legacy, new, or mixed layouts, normalizing v8 documents on save.
 
 Plugin OAuth uses the shared v8 login endpoint. Other plugin-defined HTTP
 extensions retain their declared `/v0/management` routes.
+
+## Smart Operations (optional)
+
+Apply `go run ./cmd/smartops-migrate` to a dedicated PostgreSQL 17 database using `CPA_SMARTOPS_DATABASE_URL`. Example local database in `deploy/smartops/compose.yaml`. Enable `smart-ops.enabled` and `smart-ops.intelligence.enabled` and restart the server. Scheduler and showcase start disabled. Home mode disables this service. Missing migrations do not block gateway startup. `CPA_SMARTOPS_TEST_DATABASE_URL` must point to a disposable IPv4 loopback database for integration tests.
+
+All administrative paths below are relative to `/v8/management/smart-ops`. Existing management authentication applies. Lists use `page` (1-based) and `limit` (default 20, maximum 100) and return `items`. Accounts return the complete eligible catalog. Errors use `code` and `error` without raw upstream data.
+
+| Method | Path | Contract |
+| --- | --- | --- |
+| GET | `/capabilities`, `/accounts`, `/accounts/:id/models` | Availability, limits, Codex OAuth/SIWC and native OpenAI model catalog |
+| GET, POST | `/groups` | Group name, public_name, members (account IDs). PUT and DELETE on `/:id`. Independent of proxy routing. |
+| POST | `/iq-tests/prepare` | Draw a question, returns round_id and question valid for 24 hours without inference. |
+| POST | `/iq-tests/runs` | `Idempotency-Key` required. Send the spec below with `confirm_usage: true`. Returns HTTP 202 and `run_id`. Reusing the key with different parameters returns 409. |
+| GET | `/iq-tests/runs/:id` | State and sample details. POST `/:id/cancel` cancels pending work. Started calls can still incur costs. |
+| GET | `/iq-tests/results`, `/pelican/results` | Filter by `kind`, `account_id`, `group_id`, `model`, `state`, `plan_id` or UTC `date` (YYYY-MM-DD). Append `/:id` for details. DELETE `/iq-tests/results/:id` removes terminal history only. |
+| GET, PUT | `/pelican/question-bank` | `revision`, `questions` with title, prompt and criteria. Stale revision returns 409. |
+| GET, POST | `/pelican/plans` | `name`, five-field `cron`, `enabled`, `spec`, required `daily_limit` from 1 to the global daily limit. Enabling requires scheduler and `confirm_usage`. PUT/DELETE `/:id`. POST `/:id/run` with confirmation and idempotency key leaves next_at intact. POST `/:id/pause` disables future triggers. POST `/pelican/plans/preview` with `cron` returns `next_at` and `runs_24h` without execution. |
+| GET | `/pelican/costs` | UTC day, calls, known_calls, unknown_calls, estimated cost_usd. Optional `group_id` scopes both the daily `items` and all-time `total`. Unknown calls have no estimated charge. |
+| GET, PUT | `/pelican/showcase/settings` | `enabled`, `api_enabled`, `max_items_per_group` 1–100, `retention_days` 0–90 (0 disables age expiry). Publishing includes successful group drawings, including custom prompts. Review content before enabling. |
+| GET | `/pelican/showcase/items` | Append `/:id` for detail or DELETE. Independent snapshot survives history deletion. |
+
+Example manual spec (omit confirmation in a saved plan and supply it on the enclosing request).
+
+```json
+{"account_id":"account-from-catalog","question_kind":"pelican","prompt_mode":"fixed","model":"gpt-5","reasoning_effort":"medium","parallel_count":1,"confirm_usage":true}
+```
+
+Use exactly one of `account_id` and `group_id`. Kinds are `candy`, `ciallo`, `health`, `modeltrace` (three calls per sample), `pelican` (fixed, custom with `prompt`, random with `round_id` for manual tests). Each group sample may use up to three distinct accounts on transient errors before any completed answer. Shared daily attempt limit applies to all jobs. Lost running leases become interrupted. No automatic replay. Estimates are separate from gateway billing. Retention defaults to seven days and 100 completed runs per target. Configuration applies on restart, gallery settings in PostgreSQL override YAML defaults.
+
+The independent `/pelican-showcase` page uses `GET /pelican-showcase/data` and `/pelican-showcase/data/items/:id` (alias `/pelican-showcase/items/:id`). Downstream GET and HEAD on `/api/v1/public/pelican-showcase` and `/api/v1/public/pelican-showcase/items/:id` require both switches. Use one client key header (Bearer, X-API-Key or X-Goog-API-Key). Query keys are rejected. All conditional requests authenticate before ETag checks. Lists contain `items` with `id`, `title`, `model`, `group_name`, `created_at`. The detail adds `response_text`. Treat all model content as untrusted. Never insert it in the host DOM.
+
+Migration 002 introduces persistent per-plan and per-group UTC counters. Existing plans start with a limit of 100, subject to the global cap. Migration backfills scoped costs from retained attempts only. An active plan rejects a different manual run with 409. An exhausted plan rejects a new manual run with 429. Scheduled triggers skip those slots. Each attempt reserves against both caps transactionally. Deleting history does not lower counters. Deleting a plan with active work, or a group with active work, plans or published snapshots, returns 409.
+
+### Diagnostic group policies
+
+`GET /v8/management/smart-ops/groups/:id/policy` returns `policy`, the last 20 versions in `history`, and `observations` for current members. `POST /groups/:id/policy/preview` under the same smart-ops prefix evaluates a proposed policy without saving or sending model requests. `PUT /groups/:id/policy` uses the current `revision`. Changing active rules, stopping or resuming a group, or rolling back requires `confirm: true`. Send `revision`, `rollback_revision` and `confirm` to restore an earlier snapshot as a new revision. A stale writer receives 409.
+
+Rules are scoped to diagnostics. `stopped` blocks new group calls even in observation mode. With `applied` enabled, the `models` allowlist (empty means all), `paused` account IDs and quality threshold restrict candidate selection. Direct account checks remain available. Priority mode chooses the highest score with remaining capacity. Only completed candy and Ciallo samples count towards `min_samples` and `quality_floor`. A low score alone does not restrict a credential. Scores use up to seven days of retained diagnostic evidence across the account. Default weights are 40% pass rate, 25% TTFT, 20% TPS and 15% margin. Missing metrics are excluded and available weights are normalized. Margin is unavailable until a trusted revenue ledger exists. Observed HTTP errors reduce the resulting score. These scores do not alter gateway routing or constitute model identity evidence.

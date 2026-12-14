@@ -20,6 +20,7 @@ func (s *Server) registerManagementV8Routes() {
 	v8.Use(s.managementAvailabilityMiddleware(), s.mgmt.Middleware(), func(c *gin.Context) {
 		c.Set(management.ConfigV8ContextKey, true)
 	})
+	s.smartOps.Register(v8)
 	v8.GET("/config", s.mgmt.ConfigV8)
 	v8.PUT("/config", s.mgmt.ConfigV8)
 	v8.PATCH("/config", s.mgmt.ConfigV8)
@@ -92,4 +93,19 @@ func (s *Server) registerManagementV8Routes() {
 	v8.GET("/plugins/:id/quota", s.mgmt.GetPluginQuota)
 	v8.POST("/plugins/:id/quota", s.mgmt.FetchPluginQuota)
 	v8.DELETE("/plugins/:id/quota", s.mgmt.ResetPluginQuota)
+
+	v8.GET("/proxies", s.mgmt.ListProxies)
+	v8.GET("/proxies/options", s.mgmt.ListProxyOptions)
+	v8.GET("/proxies/export", s.mgmt.ExportProxies)
+	v8.POST("/proxies", s.mgmt.CreateProxy)
+	v8.POST("/proxies/batch", s.mgmt.BatchCreateProxies)
+	v8.POST("/proxies/batch-delete", s.mgmt.BatchDeleteProxies)
+	v8.POST("/proxies/batch-test", s.mgmt.BatchTestProxies)
+	v8.POST("/proxies/import", s.mgmt.ImportProxies)
+	v8.GET("/proxies/:id", s.mgmt.GetProxy)
+	v8.PUT("/proxies/:id", s.mgmt.UpdateProxy)
+	v8.DELETE("/proxies/:id", s.mgmt.DeleteProxy)
+	v8.POST("/proxies/:id/test", s.mgmt.TestProxy)
+	v8.GET("/proxies/:id/accounts", s.mgmt.GetProxyAccounts)
+	v8.POST("/proxies/:id/set-global", s.mgmt.SetGlobalProxy)
 }

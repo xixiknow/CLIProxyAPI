@@ -3333,6 +3333,9 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (!f.disabled) {
         itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="verify" data-key="' + escapeHtml(key) + '">' + (prov === 'codex' && f.use_siwc ? '测活（仅 SIWC）' : '测活（推理探测）') + '</button>';
       }
+      if (prov === 'codex' && !f.disabled && document.documentElement.dataset.smartOpsIq) {
+        itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="iq-test" data-key="' + escapeHtml(key) + '">' + escapeHtml(document.documentElement.dataset.smartOpsIq) + '</button>';
+      }
       if (supportsLiveQuotaProbe(f)) {
         itemsHtml += '<button type="button" class="cpa-afl-menu-item" data-afl-menu-act="probe-quota" data-key="' + escapeHtml(key) + '">刷新配额与积分</button>';
       }
@@ -3892,6 +3895,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       if (!mf) return;
       if (mAct === 'download') downloadFile(mf.name);
       else if (mAct === 'verify') verifyLivenessFile(mf);
+      else if (mAct === 'iq-test') window.dispatchEvent(new CustomEvent('cpa:iq-test', { detail: { name: mf.name, index: mf.auth_index } }));
       else if (mAct === 'models') openModelsModal(mf);
       else if (mAct === 'edit') openEditModal(mf);
       else if (mAct === 'refresh') manualRefreshFile(mf);

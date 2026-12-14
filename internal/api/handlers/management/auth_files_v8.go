@@ -2,6 +2,7 @@ package management
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/kimi"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/clienterror"
+	"github.com/router-for-me/CLIProxyAPI/v8/internal/proxypool"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/proxyutil"
 )
@@ -138,6 +140,9 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 		if query := c.Request.URL.Query(); query.Has("proxy_url") || query.Has("proxy-url") {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "proxy_url must be provided in the request body"})
 			return
+		} else if query.Has("proxy_id") || query.Has("proxy-id") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "proxy_id must be provided in the request body"})
+			return
 		}
 	}
 
@@ -226,6 +231,54 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 			if rawProxy == "" {
 				rawProxy = rawProxyKebab
 			}
+
+			var rawProxyIDSnake, rawProxyIDKebab string
+			if v, exists := bodyMap["proxy_id"]; exists && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_id"})
+					return
+				}
+				rawProxyIDSnake = strings.TrimSpace(s)
+			}
+			if v, exists := bodyMap["proxy-id"]; exists && v != nil {
+				s, ok := v.(string)
+				if !ok {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_id"})
+					return
+				}
+				rawProxyIDKebab = strings.TrimSpace(s)
+			}
+			if rawProxyIDSnake != "" && rawProxyIDKebab != "" && rawProxyIDSnake != rawProxyIDKebab {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_id"})
+				return
+			}
+			rawProxyID := rawProxyIDSnake
+			if rawProxyID == "" {
+				rawProxyID = rawProxyIDKebab
+			}
+			if rawProxyID != "" && rawProxy != "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "conflicting proxy_id and proxy_url"})
+				return
+			}
+			resolvedProxyID := ""
+			if rawProxyID != "" {
+				rec, resolvedURL, errResolve := h.proxyPoolService().ResolveActiveProxyURL(c.Request.Context(), rawProxyID)
+				if errResolve != nil {
+					switch {
+					case errors.Is(errResolve, proxypool.ErrNotFound):
+						c.JSON(http.StatusNotFound, gin.H{"error": "proxy not found"})
+					case errors.Is(errResolve, proxypool.ErrProxyInactive):
+						c.JSON(http.StatusBadRequest, gin.H{"error": "proxy is inactive"})
+					default:
+						c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to resolve proxy"})
+					}
+					return
+				}
+				rawProxy = resolvedURL
+				resolvedProxyID = rec.ID
+			}
+
 			validatedProxy, errProxy := validateOAuthSessionProxyURL(rawProxy)
 			if errProxy != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
@@ -308,11 +361,14 @@ func (h *Handler) StartOAuthV8(c *gin.Context) {
 			extraMeta := make(map[string]any)
 			for k, v := range bodyMap {
 				switch k {
-				case "provider", "proxy_url", "proxy-url", "is_webui", "name", "target_auth_id", "auth_id", "auth_index", "verify", "verify_model":
+				case "provider", "proxy_url", "proxy-url", "proxy_id", "proxy-id", "is_webui", "name", "target_auth_id", "auth_id", "auth_index", "verify", "verify_model":
 					continue
 				default:
 					extraMeta[k] = v
 				}
+			}
+			if resolvedProxyID != "" {
+				extraMeta["proxy_id"] = resolvedProxyID
 			}
 			if len(extraMeta) > 0 {
 				c.Set(oauthSessionMetadataContextKey, extraMeta)
