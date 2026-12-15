@@ -1390,8 +1390,13 @@ func TestCodexExecutor_IsCompatCompactionMatrix_Issue7406(t *testing.T) {
 		t.Fatalf("max_output_tokens = %d, want 1536; body=%s", gotMax, lastBody)
 	}
 
-	// Authoritative ResolvedModelInfo{IsCompat: false} overrides local config IsCompat: true.
-	overrideResp, errOverride := executor.Execute(context.Background(), siwcAuth, cliproxyexecutor.Request{
+	// Authoritative ResolvedModelInfo{IsCompat: false} overrides local config IsCompat: true
+	// for non-SIWC credentials (SIWC credentials always run local summary compaction).
+	nonSIWCAuth := &cliproxyauth.Auth{
+		Provider:   "codex",
+		Attributes: map[string]string{"base_url": server.URL, "api_key": "outer-key"},
+	}
+	overrideResp, errOverride := executor.Execute(context.Background(), nonSIWCAuth, cliproxyexecutor.Request{
 		Model:   "deepseek-v4.1-flash",
 		Payload: trigger,
 		Metadata: map[string]any{

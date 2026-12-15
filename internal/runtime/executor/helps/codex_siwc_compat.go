@@ -206,7 +206,7 @@ func sanitizeCodexSIWCMessageItem(item ojson.Result) (string, bool) {
 		for _, part := range parts {
 			partType := strings.ToLower(strings.TrimSpace(part.Get("type").String()))
 			switch partType {
-			case "input_text", "output_text", "input_image", "input_file", "refusal":
+			case "input_text", "output_text", "input_image", "input_file", "input_audio", "refusal":
 				keptParts = append(keptParts, part.Raw)
 			default:
 				partsChanged = true
