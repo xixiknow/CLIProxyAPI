@@ -30,6 +30,11 @@ func TestInjectManagementCodexAuthServiceControls(t *testing.T) {
 		"auto_relogin_enabled",
 		"save_for_auto_relogin",
 		"登录状态维护列表",
+		"批量录入账密/MFA",
+		"findVaultAccountForTarget",
+		"login_codex",
+		"浏览器独立登录 SIWC",
+		"__standalone__",
 	} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("injected HTML missing %q", want)

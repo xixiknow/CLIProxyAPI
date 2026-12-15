@@ -483,3 +483,152 @@ func TestCodexAuthServiceAccountsEndpointsAndSaveOnLogin(t *testing.T) {
 		t.Fatalf("DELETE /accounts status=%d body=%s", rrDel.Code, rrDel.Body.String())
 	}
 }
+
+func TestCodexAuthServiceUploadExtractsVaultSecretsAndStripsPlaintext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	authDir := t.TempDir()
+	tokenStore := sdkAuth.NewFileTokenStore()
+	tokenStore.SetBaseDir(authDir)
+	manager := coreauth.NewManager(tokenStore, nil, nil)
+	cfg := &config.Config{AuthDir: authDir}
+	manager.SetConfig(cfg)
+
+	h := NewHandler(cfg, "", manager)
+	h.tokenStore = tokenStore
+
+	router := gin.New()
+	router.POST("/v8/management/credentials", h.UploadAuthFileV8)
+
+	fileName := "codex-ws1-upload@example.com-team.json"
+	payload := `{
+		"type": "codex",
+		"email": "upload@example.com",
+		"account_id": "ws_upload_1",
+		"access_token": "tok_access",
+		"refresh_token": "tok_refresh",
+		"password": "UploadSecretPassword!",
+		"mfa_secret": "JBSWY3DPEHPK3PXP"
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/v8/management/credentials?name="+fileName, strings.NewReader(payload))
+	req.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	router.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("upload status=%d body=%s", rr.Code, rr.Body.String())
+	}
+
+	// Plaintext password and MFA secret must be stripped from the saved auth JSON on disk.
+	onDisk, errRead := os.ReadFile(filepath.Join(authDir, fileName))
+	if errRead != nil {
+		t.Fatalf("read uploaded file: %v", errRead)
+	}
+	if strings.Contains(string(onDisk), "UploadSecretPassword!") || strings.Contains(string(onDisk), "JBSWY3DPEHPK3PXP") {
+		t.Fatalf("uploaded auth file on disk leaked plaintext secrets: %s", string(onDisk))
+	}
+
+	// Encrypted vault must hold the extracted password and MFA secret.
+	vault := codex.NewAuthServiceAccountVault(authDir)
+	prof, secrets, errFind := vault.FindMatch(fileName, "upload@example.com", "ws_upload_1", true)
+	if errFind != nil || prof == nil || secrets == nil {
+		t.Fatalf("expected vault profile after upload, got prof=%#v secrets=%#v err=%v", prof, secrets, errFind)
+	}
+	if secrets.Password != "UploadSecretPassword!" || secrets.MFASecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("vault secrets mismatch: %#v", secrets)
+	}
+}
+
+func TestCodexAuthServiceUploadSIWCOnlyJSONFormats(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	authDir := t.TempDir()
+	tokenStore := sdkAuth.NewFileTokenStore()
+	tokenStore.SetBaseDir(authDir)
+	manager := coreauth.NewManager(tokenStore, nil, nil)
+	cfg := &config.Config{AuthDir: authDir}
+	manager.SetConfig(cfg)
+
+	h := NewHandler(cfg, "", manager)
+	h.tokenStore = tokenStore
+
+	router := gin.New()
+	router.POST("/v8/management/credentials", h.UploadAuthFileV8)
+	router.GET("/v8/management/credentials", func(c *gin.Context) {
+		c.Set(ConfigV8ContextKey, true)
+		h.ListAuthFiles(c)
+	})
+
+	futureExp := time.Now().Add(2 * time.Hour).UTC().Format(time.RFC3339)
+
+	// 1) Nested SIWC-only file (without outer tokens, without type, without use_siwc).
+	nestedName := "siwc-nested@example.com.json"
+	nestedPayload := `{
+		"email": "nested@example.com",
+		"account_id": "ws_nested_1",
+		"siwc": {
+			"client_id": "oaiapp_nested123",
+			"access_token": "siwc-nested-at",
+			"refresh_token": "siwc-nested-rt",
+			"expires_at": "` + futureExp + `"
+		}
+	}`
+	req1 := httptest.NewRequest(http.MethodPost, "/v8/management/credentials?name="+nestedName, strings.NewReader(nestedPayload))
+	req1.Header.Set("Content-Type", "application/json")
+	rr1 := httptest.NewRecorder()
+	router.ServeHTTP(rr1, req1)
+	if rr1.Code != http.StatusOK {
+		t.Fatalf("nested siwc-only upload failed: %d %s", rr1.Code, rr1.Body.String())
+	}
+
+	// 2) Flat SIWC-only file with oaiapp_ client_id + password/MFA to auto-vault.
+	flatName := "siwc-flat@example.com.json"
+	flatPayload := `{
+		"email": "flat@example.com",
+		"account_id": "ws_flat_1",
+		"client_id": "oaiapp_flat456",
+		"access_token": "siwc-flat-at",
+		"refresh_token": "siwc-flat-rt",
+		"expires_at": "` + futureExp + `",
+		"password": "FlatSIWCPassword!",
+		"mfa_secret": "JBSWY3DPEHPK3PXP"
+	}`
+	req2 := httptest.NewRequest(http.MethodPost, "/v8/management/credentials?name="+flatName, strings.NewReader(flatPayload))
+	req2.Header.Set("Content-Type", "application/json")
+	rr2 := httptest.NewRecorder()
+	router.ServeHTTP(rr2, req2)
+	if rr2.Code != http.StatusOK {
+		t.Fatalf("flat siwc-only upload failed: %d %s", rr2.Code, rr2.Body.String())
+	}
+
+	// Both must appear as active SIWC-only Codex credentials with valid SIWC status.
+	reqList := httptest.NewRequest(http.MethodGet, "/v8/management/credentials", nil)
+	rrList := httptest.NewRecorder()
+	router.ServeHTTP(rrList, reqList)
+	if rrList.Code != http.StatusOK {
+		t.Fatalf("list failed: %d %s", rrList.Code, rrList.Body.String())
+	}
+	var listResp struct {
+		Files []map[string]any `json:"files"`
+	}
+	if err := json.Unmarshal(rrList.Body.Bytes(), &listResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(listResp.Files) != 2 {
+		t.Fatalf("expected 2 uploaded SIWC-only files, got %d: %#v", len(listResp.Files), listResp.Files)
+	}
+	for _, f := range listResp.Files {
+		if f["provider"] != "codex" || f["use_siwc"] != true || f["siwc_bound"] != true || f["siwc_only"] != true || f["siwc_status"] != "valid" || f["siwc_bind_supported"] != true {
+			t.Fatalf("unexpected SIWC-only file summary: %#v", f)
+		}
+	}
+
+	// Flat upload must also have stripped plaintext secrets and enrolled MaintainCodex=false, MaintainSIWC=true in vault.
+	vault := codex.NewAuthServiceAccountVault(authDir)
+	prof, secrets, errFind := vault.FindMatch(flatName, "flat@example.com", "ws_flat_1", true)
+	if errFind != nil || prof == nil || secrets == nil {
+		t.Fatalf("expected vault profile for flat SIWC upload: prof=%#v secrets=%#v err=%v", prof, secrets, errFind)
+	}
+	if prof.MaintainCodex || !prof.MaintainSIWC || secrets.Password != "FlatSIWCPassword!" || secrets.MFASecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("unexpected flat SIWC vault profile: prof=%#v secrets=%#v", prof, secrets)
+	}
+}

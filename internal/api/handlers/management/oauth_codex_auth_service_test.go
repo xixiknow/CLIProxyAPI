@@ -571,3 +571,350 @@ func TestCodexAuthServiceSIWCBindEndpointAndCombinedLogin(t *testing.T) {
 		t.Fatalf("expected SIWC bind request email=alice@example.com expected_account_id=ws_auto_1, got (%q, %q)", gotSIWCEmail, gotSIWCAccount)
 	}
 }
+
+func TestCodexAuthServiceLoginAutoSavesToVaultAndAllowsPasswordlessRelogin(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origRunnerFactory := newCodexAuthServiceRunner
+	origOAuthFactory := newCodexOAuthService
+	origVerifyFn := verifyCodexAuthServiceIDToken
+	origSIWCVerifyFn := verifyCodexAuthServiceSIWCIDToken
+	t.Cleanup(func() {
+		newCodexAuthServiceRunner = origRunnerFactory
+		newCodexOAuthService = origOAuthFactory
+		verifyCodexAuthServiceIDToken = origVerifyFn
+		verifyCodexAuthServiceSIWCIDToken = origSIWCVerifyFn
+	})
+
+	authDir := t.TempDir()
+	tokenStore := sdkAuth.NewFileTokenStore()
+	tokenStore.SetBaseDir(authDir)
+	manager := coreauth.NewManager(tokenStore, nil, nil)
+	cfg := &config.Config{
+		AuthDir: authDir,
+		Codex: config.CodexConfig{
+			AuthService: config.CodexAuthServiceConfig{
+				BaseURL:      "http://127.0.0.1:8788",
+				ServiceToken: "0123456789abcdef0123456789abcdef",
+			},
+		},
+	}
+	manager.SetConfig(cfg)
+
+	runner := &stubCodexAuthServiceRunner{}
+	newCodexAuthServiceRunner = func(_, _ string) (codexAuthServiceRunner, error) { return runner, nil }
+	newCodexOAuthService = func(_ *config.Config) codexOAuthService { return &stubCodexAuthServiceOAuth{} }
+	verifyCodexAuthServiceIDToken = func(_ context.Context, _ *http.Client, _ string, expectedEmail, expectedAccountID string) (*codex.VerifiedCodexIdentity, error) {
+		return &codex.VerifiedCodexIdentity{Subject: "sub-1", Email: expectedEmail, AccountID: "ws_auto_1", PlanType: "team"}, nil
+	}
+	verifyCodexAuthServiceSIWCIDToken = func(_ context.Context, _ *http.Client, _, _, _, expectedEmail, expectedAccountID string) (*codex.VerifiedCodexIdentity, error) {
+		return &codex.VerifiedCodexIdentity{Subject: "sub-1", Email: expectedEmail, AccountID: expectedAccountID, PlanType: "team"}, nil
+	}
+
+	h := NewHandler(cfg, "", manager)
+	h.tokenStore = tokenStore
+	h.siwcOAuthFactory = func(_ *config.Config, _ string) siwcOAuthService { return &stubCodexAuthServiceSIWC{} }
+
+	router := gin.New()
+	router.POST("/v8/management/oauth/codex-auth-service/login", h.StartCodexAuthServiceLogin)
+	router.POST("/v8/management/oauth/codex-auth-service/siwc-bind", h.StartCodexAuthServiceSIWCBind)
+	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
+
+	pollUntilDone := func(state string) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		var body map[string]any
+		for time.Now().Before(deadline) {
+			req := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/status?state="+state, nil)
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			if err := json.Unmarshal(rr.Body.Bytes(), &body); err != nil {
+				t.Fatal(err)
+			}
+			if body["status"] != "wait" {
+				return body
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for oauth state %s", state)
+		return nil
+	}
+
+	// 1) Initial import omitting save_for_auto_relogin must still record password + MFA into the vault before completing.
+	importPayload := `{"email":"alice@example.com","password":"ImportSecret!2026","mfa_secret":"JBSWY3DPEHPK3PXP"}`
+	reqImport := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/login", strings.NewReader(importPayload))
+	reqImport.Header.Set("Content-Type", "application/json")
+	rrImport := httptest.NewRecorder()
+	router.ServeHTTP(rrImport, reqImport)
+	if rrImport.Code != http.StatusOK {
+		t.Fatalf("import status=%d body=%s", rrImport.Code, rrImport.Body.String())
+	}
+	var importStart struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(rrImport.Body.Bytes(), &importStart)
+	t.Cleanup(func() { CancelOAuthSession(importStart.State) })
+	importStatus := pollUntilDone(importStart.State)
+	if importStatus["status"] != "ok" || importStatus["vault_saved"] != true {
+		t.Fatalf("expected import ok with vault_saved=true, got %#v", importStatus)
+	}
+	authID, _ := importStatus["auth_id"].(string)
+	if authID == "" {
+		t.Fatalf("missing auth_id: %#v", importStatus)
+	}
+
+	// Immediately verify the vault already has both password and MFA secret (no race after status=ok).
+	vault := codex.NewAuthServiceAccountVault(authDir)
+	prof, secrets, errGet := vault.Get(authID, true)
+	if errGet != nil || prof == nil || secrets == nil {
+		t.Fatalf("vault.Get failed: prof=%#v secrets=%#v err=%v", prof, secrets, errGet)
+	}
+	if secrets.Password != "ImportSecret!2026" || secrets.MFASecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("unexpected vaulted secrets: %#v", secrets)
+	}
+
+	// 2) Targeted re-login with empty password & empty mfa_secret must reuse vaulted credentials automatically.
+	reloginBody, _ := json.Marshal(map[string]any{
+		"name": authID,
+	})
+	reqRelogin := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/login", bytes.NewReader(reloginBody))
+	reqRelogin.Header.Set("Content-Type", "application/json")
+	rrRelogin := httptest.NewRecorder()
+	router.ServeHTTP(rrRelogin, reqRelogin)
+	if rrRelogin.Code != http.StatusOK {
+		t.Fatalf("passwordless relogin status=%d body=%s", rrRelogin.Code, rrRelogin.Body.String())
+	}
+	var reloginStart struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(rrRelogin.Body.Bytes(), &reloginStart)
+	t.Cleanup(func() { CancelOAuthSession(reloginStart.State) })
+	reloginStatus := pollUntilDone(reloginStart.State)
+	if reloginStatus["status"] != "ok" || reloginStatus["vault_saved"] != true {
+		t.Fatalf("expected passwordless relogin ok, got %#v", reloginStatus)
+	}
+	runner.mu.Lock()
+	gotReloginPwd := runner.capturedReq.Password
+	gotReloginMFA := runner.capturedReq.MFASecret
+	runner.mu.Unlock()
+	if gotReloginPwd != "ImportSecret!2026" || gotReloginMFA != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("relogin did not reuse vaulted credentials: pwd=%q mfa=%q", gotReloginPwd, gotReloginMFA)
+	}
+
+	// 3) Standalone SIWC bind with empty password & empty mfa_secret must also reuse vaulted credentials.
+	siwcBody, _ := json.Marshal(map[string]any{
+		"name": authID,
+	})
+	reqSIWC := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/siwc-bind", bytes.NewReader(siwcBody))
+	reqSIWC.Header.Set("Content-Type", "application/json")
+	rrSIWC := httptest.NewRecorder()
+	router.ServeHTTP(rrSIWC, reqSIWC)
+	if rrSIWC.Code != http.StatusOK {
+		t.Fatalf("passwordless siwc-bind status=%d body=%s", rrSIWC.Code, rrSIWC.Body.String())
+	}
+	var siwcStart struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(rrSIWC.Body.Bytes(), &siwcStart)
+	t.Cleanup(func() { CancelOAuthSession(siwcStart.State) })
+	siwcStatus := pollUntilDone(siwcStart.State)
+	if siwcStatus["status"] != "ok" || siwcStatus["siwc_bound"] != true || siwcStatus["vault_saved"] != true {
+		t.Fatalf("expected passwordless siwc bind ok, got %#v", siwcStatus)
+	}
+	runner.mu.Lock()
+	gotSIWCPwd := runner.capturedSIWCReq.Password
+	gotSIWCMFA := runner.capturedSIWCReq.MFASecret
+	runner.mu.Unlock()
+	if gotSIWCPwd != "ImportSecret!2026" || gotSIWCMFA != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("siwc-bind did not reuse vaulted credentials: pwd=%q mfa=%q", gotSIWCPwd, gotSIWCMFA)
+	}
+
+	// 4) Explicitly passing save_for_auto_relogin=false opts out of vault creation.
+	_, _ = vault.Delete(authID)
+	optOutBody := `{"email":"alice@example.com","password":"OptOutPassword!","save_for_auto_relogin":false}`
+	reqOptOut := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/login", strings.NewReader(optOutBody))
+	reqOptOut.Header.Set("Content-Type", "application/json")
+	rrOptOut := httptest.NewRecorder()
+	router.ServeHTTP(rrOptOut, reqOptOut)
+	if rrOptOut.Code != http.StatusOK {
+		t.Fatalf("opt-out login status=%d body=%s", rrOptOut.Code, rrOptOut.Body.String())
+	}
+	var optOutStart struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(rrOptOut.Body.Bytes(), &optOutStart)
+	t.Cleanup(func() { CancelOAuthSession(optOutStart.State) })
+	optOutStatus := pollUntilDone(optOutStart.State)
+	if optOutStatus["status"] != "ok" {
+		t.Fatalf("expected opt-out login ok, got %#v", optOutStatus)
+	}
+	profAfterOptOut, _, errGetOptOut := vault.Get(authID, false)
+	if errGetOptOut != nil || profAfterOptOut != nil {
+		t.Fatalf("expected no vault profile when save_for_auto_relogin=false, got prof=%#v err=%v", profAfterOptOut, errGetOptOut)
+	}
+}
+
+func TestCodexAuthServiceStandaloneSIWCAndSelectableTargets(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	origRunnerFactory := newCodexAuthServiceRunner
+	origOAuthFactory := newCodexOAuthService
+	origVerifyFn := verifyCodexAuthServiceIDToken
+	origSIWCVerifyFn := verifyCodexAuthServiceSIWCIDToken
+	t.Cleanup(func() {
+		newCodexAuthServiceRunner = origRunnerFactory
+		newCodexOAuthService = origOAuthFactory
+		verifyCodexAuthServiceIDToken = origVerifyFn
+		verifyCodexAuthServiceSIWCIDToken = origSIWCVerifyFn
+	})
+
+	authDir := t.TempDir()
+	tokenStore := sdkAuth.NewFileTokenStore()
+	tokenStore.SetBaseDir(authDir)
+	manager := coreauth.NewManager(tokenStore, nil, nil)
+	cfg := &config.Config{
+		AuthDir: authDir,
+		Codex: config.CodexConfig{
+			AuthService: config.CodexAuthServiceConfig{
+				BaseURL:      "http://127.0.0.1:8788",
+				ServiceToken: "0123456789abcdef0123456789abcdef",
+			},
+		},
+	}
+	manager.SetConfig(cfg)
+
+	runner := &stubCodexAuthServiceRunner{}
+	newCodexAuthServiceRunner = func(_, _ string) (codexAuthServiceRunner, error) { return runner, nil }
+	newCodexOAuthService = func(_ *config.Config) codexOAuthService { return &stubCodexAuthServiceOAuth{} }
+	verifyCodexAuthServiceIDToken = func(_ context.Context, _ *http.Client, _ string, expectedEmail, expectedAccountID string) (*codex.VerifiedCodexIdentity, error) {
+		return &codex.VerifiedCodexIdentity{Subject: "sub-1", Email: expectedEmail, AccountID: "ws_auto_1", PlanType: "team"}, nil
+	}
+	verifyCodexAuthServiceSIWCIDToken = func(_ context.Context, _ *http.Client, _, _, _, expectedEmail, expectedAccountID string) (*codex.VerifiedCodexIdentity, error) {
+		return &codex.VerifiedCodexIdentity{Subject: "sub-1", Email: expectedEmail, AccountID: "ws_auto_1", PlanType: "team"}, nil
+	}
+
+	h := NewHandler(cfg, "", manager)
+	h.tokenStore = tokenStore
+	h.siwcOAuthFactory = func(_ *config.Config, _ string) siwcOAuthService { return &stubCodexAuthServiceSIWC{} }
+
+	router := gin.New()
+	router.POST("/v8/management/oauth/codex-auth-service/login", h.StartCodexAuthServiceLogin)
+	router.POST("/v8/management/oauth/codex-auth-service/siwc-bind", h.StartCodexAuthServiceSIWCBind)
+	router.GET("/v8/management/oauth/status", h.GetAuthStatus)
+
+	pollUntilDone := func(state string) map[string]any {
+		t.Helper()
+		deadline := time.Now().Add(5 * time.Second)
+		var body map[string]any
+		for time.Now().Before(deadline) {
+			req := httptest.NewRequest(http.MethodGet, "/v8/management/oauth/status?state="+state, nil)
+			rr := httptest.NewRecorder()
+			router.ServeHTTP(rr, req)
+			_ = json.Unmarshal(rr.Body.Bytes(), &body)
+			if body["status"] != "wait" {
+				return body
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatalf("timed out waiting for state %s", state)
+		return nil
+	}
+
+	// 1) Neither codex nor siwc selected -> 400.
+	reqBad := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/login", strings.NewReader(`{"email":"siwc@example.com","password":"pw","login_codex":false,"bind_siwc":false}`))
+	reqBad.Header.Set("Content-Type", "application/json")
+	rrBad := httptest.NewRecorder()
+	router.ServeHTTP(rrBad, reqBad)
+	if rrBad.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when neither codex nor siwc selected, got %d body=%s", rrBad.Code, rrBad.Body.String())
+	}
+
+	// 2) Standalone SIWC-only login via /login (login_codex=false, bind_siwc=true).
+	reqSIWCOnly := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/login", strings.NewReader(`{"email":"siwc-only@example.com","password":"SiwcOnlyPass!","mfa_secret":"JBSWY3DPEHPK3PXP","login_codex":false,"bind_siwc":true}`))
+	reqSIWCOnly.Header.Set("Content-Type", "application/json")
+	rrSIWCOnly := httptest.NewRecorder()
+	router.ServeHTTP(rrSIWCOnly, reqSIWCOnly)
+	if rrSIWCOnly.Code != http.StatusOK {
+		t.Fatalf("siwc-only login status=%d body=%s", rrSIWCOnly.Code, rrSIWCOnly.Body.String())
+	}
+	var startResp struct {
+		State      string `json:"state"`
+		Flow       string `json:"flow"`
+		Standalone bool   `json:"standalone"`
+	}
+	_ = json.Unmarshal(rrSIWCOnly.Body.Bytes(), &startResp)
+	t.Cleanup(func() { CancelOAuthSession(startResp.State) })
+	if startResp.Flow != "siwc_only" || !startResp.Standalone {
+		t.Fatalf("expected siwc_only standalone start response, got %#v", startResp)
+	}
+	st := pollUntilDone(startResp.State)
+	if st["status"] != "ok" || st["siwc_bound"] != true || st["vault_saved"] != true {
+		t.Fatalf("expected siwc-only completion ok, got %#v", st)
+	}
+	authID, _ := st["auth_id"].(string)
+	savedAuth, ok := manager.GetByID(authID)
+	if !ok || savedAuth == nil {
+		t.Fatalf("expected saved siwc-only auth %q in manager", authID)
+	}
+	if !coreauth.IsCodexUseSIWC(savedAuth) || codexMetadataHasOuterTokens(savedAuth.Metadata) || !codexMetadataHasSIWCTokens(savedAuth.Metadata) {
+		t.Fatalf("expected SIWC-only credential without outer tokens, got meta=%#v", savedAuth.Metadata)
+	}
+	if !siwcBindEligible(savedAuth) {
+		t.Fatal("expected SIWC-only credential to remain eligible for future SIWC re-bind")
+	}
+
+	// Vault must record MaintainCodex=false, MaintainSIWC=true and maintainer must report codex_status=siwc_only.
+	vault := codex.NewAuthServiceAccountVault(authDir)
+	prof, secrets, errGet := vault.Get(authID, true)
+	if errGet != nil || prof == nil || secrets == nil {
+		t.Fatalf("vault.Get failed: %v", errGet)
+	}
+	if prof.MaintainCodex || !prof.MaintainSIWC || secrets.Password != "SiwcOnlyPass!" || secrets.MFASecret != "JBSWY3DPEHPK3PXP" {
+		t.Fatalf("unexpected vault profile for siwc-only account: prof=%#v secrets=%#v", prof, secrets)
+	}
+	health := EvaluateCodexLoginHealth(savedAuth, prof, time.Now())
+	if health.CodexStatus != "siwc_only" || health.NeedsCodex {
+		t.Fatalf("expected codex_status=siwc_only and needs_codex=false, got %#v", health)
+	}
+
+	// 3) Targeted SIWC-only relogin on the SIWC-only credential without re-entering password/MFA.
+	reloginBody, _ := json.Marshal(map[string]any{
+		"name":        authID,
+		"login_codex": false,
+		"bind_siwc":   true,
+	})
+	reqRelogin := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/login", bytes.NewReader(reloginBody))
+	reqRelogin.Header.Set("Content-Type", "application/json")
+	rrRelogin := httptest.NewRecorder()
+	router.ServeHTTP(rrRelogin, reqRelogin)
+	if rrRelogin.Code != http.StatusOK {
+		t.Fatalf("targeted siwc-only relogin status=%d body=%s", rrRelogin.Code, rrRelogin.Body.String())
+	}
+	var reloginStart struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(rrRelogin.Body.Bytes(), &reloginStart)
+	t.Cleanup(func() { CancelOAuthSession(reloginStart.State) })
+	reloginSt := pollUntilDone(reloginStart.State)
+	if reloginSt["status"] != "ok" || reloginSt["siwc_bound"] != true {
+		t.Fatalf("expected targeted siwc-only relogin ok, got %#v", reloginSt)
+	}
+
+	// 4) Standalone SIWC via /siwc-bind with standalone=true.
+	reqStandaloneBind := httptest.NewRequest(http.MethodPost, "/v8/management/oauth/codex-auth-service/siwc-bind", strings.NewReader(`{"standalone":true,"email":"standalone-bind@example.com","password":"BindPass!"}`))
+	reqStandaloneBind.Header.Set("Content-Type", "application/json")
+	rrStandaloneBind := httptest.NewRecorder()
+	router.ServeHTTP(rrStandaloneBind, reqStandaloneBind)
+	if rrStandaloneBind.Code != http.StatusOK {
+		t.Fatalf("standalone siwc-bind status=%d body=%s", rrStandaloneBind.Code, rrStandaloneBind.Body.String())
+	}
+	var sbStart struct {
+		State string `json:"state"`
+	}
+	_ = json.Unmarshal(rrStandaloneBind.Body.Bytes(), &sbStart)
+	t.Cleanup(func() { CancelOAuthSession(sbStart.State) })
+	sbSt := pollUntilDone(sbStart.State)
+	if sbSt["status"] != "ok" || sbSt["siwc_bound"] != true {
+		t.Fatalf("expected standalone siwc-bind ok, got %#v", sbSt)
+	}
+}

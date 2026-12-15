@@ -77,27 +77,33 @@ func EvaluateCodexLoginHealth(auth *coreauth.Auth, profile *codex.AuthServiceAcc
 		outerExpired = true
 	}
 
+	siwcOnly := outerAccess == "" && outerRefresh == "" && (coreauth.HasCodexSIWCCredentials(auth) || (profile != nil && !profile.MaintainCodex && profile.MaintainSIWC))
+
 	// Determine whether outer Codex login is dropped.
 	codexDropped := false
-	if outerRefreshRejected {
-		codexDropped = true
-	} else if outerRefresh == "" && (outerAccess == "" || outerExpired || outerAccessRejected) {
-		codexDropped = true
-	} else if auth.RequiresSignIn {
-		// If SIWC refresh was rejected while outer token is still healthy/unexpired, don't force outer relogin.
-		siwcOnlyFailure := siwcRefreshRejected && !outerRefreshRejected && !outerAccessRejected && outerAccess != "" && !outerExpired
-		if !siwcOnlyFailure {
+	if !siwcOnly {
+		if outerRefreshRejected {
 			codexDropped = true
+		} else if outerRefresh == "" && (outerAccess == "" || outerExpired || outerAccessRejected) {
+			codexDropped = true
+		} else if auth.RequiresSignIn {
+			// If SIWC refresh was rejected while outer token is still healthy/unexpired, don't force outer relogin.
+			siwcOnlyFailure := siwcRefreshRejected && !outerRefreshRejected && !outerAccessRejected && outerAccess != "" && !outerExpired
+			if !siwcOnlyFailure {
+				codexDropped = true
+			}
 		}
 	}
 
 	siwcStatus := auth.CodexSIWCStatus(now)
 	siwcDropped := false
-	if profile != nil && profile.MaintainSIWC {
+	if (profile != nil && profile.MaintainSIWC) || siwcOnly {
 		switch siwcStatus {
 		case coreauth.SIWCStatusOff:
 			// User opted to maintain SIWC, but SIWC is not bound or disabled.
-			siwcDropped = true
+			if profile != nil && profile.MaintainSIWC {
+				siwcDropped = true
+			}
 		case coreauth.SIWCStatusInvalid:
 			// Trigger re-login only when refresh has failed/rejected or refresh token is absent.
 			if siwcRefreshRejected || siwcRefresh == "" || auth.RequiresSignIn || auth.RefreshError != nil || auth.Status == coreauth.StatusError {
@@ -107,7 +113,9 @@ func EvaluateCodexLoginHealth(auth *coreauth.Auth, profile *codex.AuthServiceAcc
 	}
 
 	codexStatus := "healthy"
-	if codexDropped {
+	if siwcOnly {
+		codexStatus = "siwc_only"
+	} else if codexDropped {
 		codexStatus = "dropped"
 	}
 
@@ -424,13 +432,6 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 	if errVault != nil {
 		return errVault
 	}
-	profile, secrets, errGet := vault.Get(authID, true)
-	if errGet != nil {
-		return errGet
-	}
-	if profile == nil || secrets == nil || secrets.Password == "" {
-		return errors.New("managed account profile not found or missing password")
-	}
 
 	h.mu.Lock()
 	manager := h.authManager
@@ -438,10 +439,23 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 	if manager == nil {
 		return errors.New("auth manager unavailable")
 	}
-	auth, okAuth := manager.GetByID(authID)
+	auth, okAuth := h.lookupAuthFile(authID, "")
 	if !okAuth || auth == nil {
 		return errors.New("target codex credential not found in runtime")
 	}
+	targetAuthID := strings.TrimSpace(auth.ID)
+	if targetAuthID == "" {
+		targetAuthID = authID
+	}
+	authEmailVal, authAccountID := authIdentityEmailAndAccountID(auth)
+	profile, secrets, errGet := vault.FindMatch(targetAuthID, authEmailVal, authAccountID, true)
+	if errGet != nil {
+		return errGet
+	}
+	if profile == nil || secrets == nil || secrets.Password == "" {
+		return errors.New("managed account profile not found or missing password")
+	}
+	vaultKey := profile.AuthID
 
 	now := m.now().UTC()
 	health := EvaluateCodexLoginHealth(auth, profile, now)
@@ -463,7 +477,7 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 		return fmt.Errorf("invalid relogin mode %q", mode)
 	}
 
-	_ = vault.UpdateStatus(authID, func(p *codex.AuthServiceAccountProfile) {
+	_ = vault.UpdateStatus(vaultKey, func(p *codex.AuthServiceAccountProfile) {
 		p.LastCheckAt = now
 	})
 	if !doCodex && !doSIWC {
@@ -495,10 +509,9 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 	}
 
 	oauthCfg := h.oauthConfigWithProxy(effectiveProxyURL)
-	expectedAccountID := strings.TrimSpace(profile.AccountID)
-	if expectedAccountID == "" {
-		_, targetAccountID := authIdentityEmailAndAccountID(auth)
-		expectedAccountID = strings.TrimSpace(targetAccountID)
+	expectedAccountID := strings.TrimSpace(authAccountID)
+	if expectedAccountID == "" && profile.AuthID == targetAuthID {
+		expectedAccountID = strings.TrimSpace(profile.AccountID)
 	}
 	workspacePolicy := strings.TrimSpace(profile.WorkspacePolicy)
 	if workspacePolicy == "" {
@@ -515,7 +528,7 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 		} else {
 			completedTargets = append(completedTargets, "codex")
 			// Re-fetch updated auth & account_id before SIWC step.
-			if refreshedAuth, okRef := manager.GetByID(authID); okRef && refreshedAuth != nil {
+			if refreshedAuth, okRef := manager.GetByID(targetAuthID); okRef && refreshedAuth != nil {
 				auth = refreshedAuth
 				if _, acctID := authIdentityEmailAndAccountID(refreshedAuth); strings.TrimSpace(acctID) != "" {
 					expectedAccountID = strings.TrimSpace(acctID)
@@ -530,7 +543,7 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 			ctx,
 			runner,
 			oauthCfg,
-			authID,
+			targetAuthID,
 			expectedAccountID,
 			profile.Email,
 			secrets.Password,
@@ -557,7 +570,7 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 			m.globalPausedUntil = finishedAt.Add(30 * time.Minute)
 			m.mu.Unlock()
 		}
-		_ = vault.UpdateStatus(authID, func(p *codex.AuthServiceAccountProfile) {
+		_ = vault.UpdateStatus(vaultKey, func(p *codex.AuthServiceAccountProfile) {
 			p.LastCheckAt = finishedAt
 			p.LastError = msg
 			p.LastErrorCode = errCode
@@ -569,12 +582,42 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 				p.NextRetryAfter = finishedAt.Add(autoReloginBackoff(p.ConsecutiveFails, retryAfter))
 			}
 		})
-		log.Warnf("codex auth-service auto-relogin failed (auth_id=%s mode=%s code=%s): %s", authID, mode, errCode, msg)
+		log.Warnf("codex auth-service auto-relogin failed (auth_id=%s mode=%s code=%s): %s", targetAuthID, mode, errCode, msg)
 		return lastErr
 	}
 
 	targetSummary := strings.Join(completedTargets, "+")
-	_ = vault.UpdateStatus(authID, func(p *codex.AuthServiceAccountProfile) {
+	if vaultKey != targetAuthID {
+		pwd := secrets.Password
+		acct := expectedAccountID
+		pol := workspacePolicy
+		ag := profile.AgentName
+		px := profile.ProxyURL
+		maintainCodex := profile.MaintainCodex
+		maintainSIWC := profile.MaintainSIWC || doSIWC
+		enabled := profile.Enabled
+		upsertIn := codex.AuthServiceAccountUpsert{
+			AuthID:          targetAuthID,
+			Email:           firstNonEmpty(strings.TrimSpace(authEmailVal), profile.Email),
+			Password:        &pwd,
+			AccountID:       &acct,
+			WorkspacePolicy: &pol,
+			AgentName:       &ag,
+			ProxyURL:        &px,
+			MaintainCodex:   &maintainCodex,
+			MaintainSIWC:    &maintainSIWC,
+			Enabled:         &enabled,
+			ResetFailure:    true,
+		}
+		if secrets.MFASecret != "" {
+			mfa := secrets.MFASecret
+			upsertIn.MFASecret = &mfa
+		}
+		if _, errBind := vault.Upsert(upsertIn); errBind == nil {
+			vaultKey = targetAuthID
+		}
+	}
+	_ = vault.UpdateStatus(vaultKey, func(p *codex.AuthServiceAccountProfile) {
 		p.LastCheckAt = finishedAt
 		p.LastReloginAt = finishedAt
 		p.LastReloginTarget = targetSummary
@@ -585,7 +628,7 @@ func (m *codexAuthServiceMaintainer) executeRelogin(ctx context.Context, authID,
 		p.NextRetryAfter = time.Time{}
 		p.StoppedReason = ""
 	})
-	log.Infof("codex auth-service auto-relogin succeeded (auth_id=%s targets=%s)", authID, targetSummary)
+	log.Infof("codex auth-service auto-relogin succeeded (auth_id=%s targets=%s)", targetAuthID, targetSummary)
 	return nil
 }
 
@@ -745,11 +788,15 @@ type codexAuthServiceAccountView struct {
 func (m *codexAuthServiceMaintainer) buildAccountView(p *codex.AuthServiceAccountProfile, now time.Time) codexAuthServiceAccountView {
 	var auth *coreauth.Auth
 	if m.handler != nil && m.handler.authManager != nil {
-		if found, ok := m.handler.authManager.GetByID(p.AuthID); ok {
+		if found, ok := m.handler.lookupAuthFile(p.AuthID, ""); ok {
 			auth = found
 		}
 	}
 	health := EvaluateCodexLoginHealth(auth, p, now)
+	inFlight := m.isInFlight(p.AuthID)
+	if !inFlight && auth != nil && strings.TrimSpace(auth.ID) != "" {
+		inFlight = m.isInFlight(strings.TrimSpace(auth.ID))
+	}
 	view := codexAuthServiceAccountView{
 		AuthID:            p.AuthID,
 		Email:             p.Email,
@@ -766,7 +813,7 @@ func (m *codexAuthServiceMaintainer) buildAccountView(p *codex.AuthServiceAccoun
 		SIWCStatus:        health.SIWCStatus,
 		NeedsReloginCodex: health.NeedsCodex,
 		NeedsReloginSIWC:  health.NeedsSIWC,
-		InFlight:          m.isInFlight(p.AuthID),
+		InFlight:          inFlight,
 		LastReloginTarget: p.LastReloginTarget,
 		LastError:         p.LastError,
 		LastErrorCode:     p.LastErrorCode,
@@ -872,7 +919,10 @@ func (h *Handler) UpsertCodexAuthServiceAccount(c *gin.Context) {
 	email := strings.TrimSpace(req.Email)
 	var acctPtr *string = req.AccountID
 	if h.authManager != nil {
-		if existingAuth, ok := h.authManager.GetByID(authID); ok && existingAuth != nil {
+		if existingAuth, ok := h.lookupAuthFile(authID, ""); ok && existingAuth != nil {
+			if strings.TrimSpace(existingAuth.ID) != "" {
+				authID = strings.TrimSpace(existingAuth.ID)
+			}
 			authEmail, authAcct := authIdentityEmailAndAccountID(existingAuth)
 			if email == "" && strings.TrimSpace(authEmail) != "" {
 				email = strings.TrimSpace(authEmail)
@@ -977,13 +1027,36 @@ func (h *Handler) TriggerCodexAuthServiceRelogin(c *gin.Context) {
 		return
 	}
 
-	if !m.tryMarkInFlight(authID) {
+	resolvedAuthID := authID
+	var authEmailVal, authAccountID string
+	if existingAuth, ok := h.lookupAuthFile(authID, ""); ok && existingAuth != nil {
+		if strings.TrimSpace(existingAuth.ID) != "" {
+			resolvedAuthID = strings.TrimSpace(existingAuth.ID)
+		}
+		authEmailVal, authAccountID = authIdentityEmailAndAccountID(existingAuth)
+	}
+	vault, errVault := m.getVault(cfg)
+	if errVault != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errVault.Error()})
+		return
+	}
+	profile, secrets, errFind := vault.FindMatch(resolvedAuthID, authEmailVal, authAccountID, true)
+	if errFind != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": errFind.Error()})
+		return
+	}
+	if profile == nil || secrets == nil || secrets.Password == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "managed account profile not found or missing password"})
+		return
+	}
+
+	if !m.tryMarkInFlight(resolvedAuthID) {
 		c.JSON(http.StatusConflict, gin.H{"error": "relogin is already in progress for this account"})
 		return
 	}
 	go func() {
-		defer m.clearInFlight(authID)
-		_ = m.executeRelogin(context.Background(), authID, mode)
+		defer m.clearInFlight(resolvedAuthID)
+		_ = m.executeRelogin(context.Background(), resolvedAuthID, mode)
 	}()
-	c.JSON(http.StatusOK, gin.H{"status": "ok", "triggered": authID, "mode": mode})
+	c.JSON(http.StatusOK, gin.H{"status": "ok", "triggered": resolvedAuthID, "mode": mode})
 }

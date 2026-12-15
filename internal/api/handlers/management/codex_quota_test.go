@@ -317,3 +317,50 @@ func TestBuildAuthFileEntry_V8ExtendedFieldsAndSanitizedProxy(t *testing.T) {
 		}
 	}
 }
+
+func TestConsumeCodexResetCreditV8_NeverReturns502OnUpstreamError(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"detail":"No eligible rate limit to reset"}`))
+	}))
+	defer srv.Close()
+
+	origConsume := codexWhamResetConsumeURL
+	codexWhamResetConsumeURL = srv.URL + "/reset-consume"
+	t.Cleanup(func() { codexWhamResetConsumeURL = origConsume })
+
+	store := &memoryAuthStore{}
+	mgr := coreauth.NewManager(store, nil, nil)
+	record := &coreauth.Auth{
+		ID:       "codex-err.json",
+		FileName: "codex-err.json",
+		Provider: "codex",
+		Metadata: map[string]any{
+			"type":         "codex",
+			"access_token": "codex-access-1",
+		},
+	}
+	if _, err := mgr.Register(context.Background(), record); err != nil {
+		t.Fatalf("Register failed: %v", err)
+	}
+	h := NewHandlerWithoutConfigFilePath(&config.Config{AuthDir: t.TempDir()}, mgr)
+
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v8/management/credentials/codex-quota/reset", strings.NewReader(`{"name":"codex-err.json"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	h.ConsumeCodexResetCreditV8(c)
+
+	if rec.Code == http.StatusBadGateway {
+		t.Fatalf("must not return 502 Bad Gateway (Cloudflare intercepts 502), got %d body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400 body=%s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "No eligible rate limit to reset") {
+		t.Fatalf("expected readable upstream detail, got %s", rec.Body.String())
+	}
+}

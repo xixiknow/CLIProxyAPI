@@ -1652,7 +1652,7 @@ func (h *Handler) writeCompletedOAuthStatus(c *gin.Context, state string, sessio
 			resp["verification_error"] = session.VerifyError
 		}
 	}
-	for _, k := range []string{"task_id", "proxy_mode", "flow", "email", "account_id", "plan_type", "selected_workspace", "selection_reason", "candidate_count", "siwc_bound", "siwc_client_id", "siwc_error"} {
+	for _, k := range []string{"task_id", "proxy_mode", "flow", "email", "account_id", "plan_type", "selected_workspace", "selection_reason", "candidate_count", "siwc_bound", "siwc_client_id", "siwc_error", "vault_saved", "vault_error"} {
 		if v, exists := session.Detail[k]; exists {
 			resp[k] = v
 		}

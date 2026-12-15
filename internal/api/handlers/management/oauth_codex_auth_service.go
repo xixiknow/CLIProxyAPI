@@ -248,8 +248,10 @@ type codexAuthServiceLoginRequest struct {
 	MFASecret          string `json:"mfa_secret"`
 	WorkspacePolicy    string `json:"workspace_policy"`
 	ExpectedAccountID  string `json:"expected_account_id"`
+	LoginCodex         *bool  `json:"login_codex"`
+	LoginSIWC          *bool  `json:"login_siwc"`
 	BindSIWC           bool   `json:"bind_siwc"`
-	SaveForAutoRelogin bool   `json:"save_for_auto_relogin"`
+	SaveForAutoRelogin *bool  `json:"save_for_auto_relogin"`
 	AgentName          string `json:"agent_name"`
 	ProxyURL           string `json:"proxy_url"`
 	ProxyURLKebab      string `json:"proxy-url"`
@@ -259,6 +261,94 @@ type codexAuthServiceLoginRequest struct {
 	AuthIndex          string `json:"auth_index"`
 	Verify             bool   `json:"verify"`
 	VerifyModel        string `json:"verify_model"`
+}
+
+func shouldSaveForAutoRelogin(flag *bool) bool {
+	return flag == nil || *flag
+}
+
+func resolveCodexAuthServiceLoginTargets(req codexAuthServiceLoginRequest) (doCodex bool, doSIWC bool) {
+	doCodex = req.LoginCodex == nil || *req.LoginCodex
+	doSIWC = req.BindSIWC || (req.LoginSIWC != nil && *req.LoginSIWC)
+	return doCodex, doSIWC
+}
+
+func buildStandaloneSIWCCodexAuthRecord(tokenData *codex.CodexSIWCTokenData, emailHint, accountIDHint, planTypeHint string) (*coreauth.Auth, string, string, string) {
+	if tokenData == nil {
+		return nil, "", "", ""
+	}
+	email := strings.TrimSpace(emailHint)
+	accountID := strings.TrimSpace(accountIDHint)
+	planType := strings.TrimSpace(planTypeHint)
+
+	for _, rawTok := range []string{tokenData.IDToken, tokenData.AccessToken} {
+		rawTok = strings.TrimSpace(rawTok)
+		if rawTok == "" {
+			continue
+		}
+		if claims, errParse := codex.ParseJWTToken(rawTok); errParse == nil && claims != nil {
+			if email == "" && strings.TrimSpace(claims.Email) != "" {
+				email = strings.TrimSpace(claims.Email)
+			}
+			if accountID == "" && strings.TrimSpace(claims.CodexAuthInfo.ChatgptAccountID) != "" {
+				accountID = strings.TrimSpace(claims.CodexAuthInfo.ChatgptAccountID)
+			}
+			if planType == "" && strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType) != "" {
+				planType = strings.TrimSpace(claims.CodexAuthInfo.ChatgptPlanType)
+			}
+		}
+	}
+	if planType == "" {
+		planType = codex.DefaultPlanType
+	}
+	hashSource := accountID
+	if hashSource == "" {
+		hashSource = firstNonEmpty(strings.TrimSpace(tokenData.ClientID), strings.TrimSpace(tokenData.DeviceID), email)
+	}
+	hashAccountID := ""
+	if hashSource != "" {
+		digest := sha256.Sum256([]byte(hashSource))
+		hashAccountID = hex.EncodeToString(digest[:])[:8]
+	}
+	fileEmail := email
+	if fileEmail == "" {
+		shortID := hashAccountID
+		if shortID == "" {
+			shortID = "account"
+		}
+		fileEmail = "siwc-" + shortID
+	}
+	fileName := codex.CredentialFileName(fileEmail, planType, hashAccountID, true)
+	useSIWC := true
+	siwcMap := tokenData.ToMap()
+	tokenStorage := &codex.CodexTokenStorage{
+		Type:        "codex",
+		Email:       email,
+		AccountID:   accountID,
+		PlanType:    planType,
+		LastRefresh: tokenData.LastRefresh,
+		UseSIWC:     &useSIWC,
+		SIWC:        siwcMap,
+	}
+	metadata := map[string]any{
+		"type":       "codex",
+		"email":      email,
+		"account_id": accountID,
+		"plan_type":  planType,
+		"use_siwc":   true,
+		"siwc":       siwcMap,
+	}
+	record := &coreauth.Auth{
+		ID:       fileName,
+		Provider: "codex",
+		FileName: fileName,
+		Storage:  tokenStorage,
+		Metadata: metadata,
+		Attributes: map[string]string{
+			"plan_type": planType,
+		},
+	}
+	return record, email, accountID, planType
 }
 
 // StartCodexAuthServiceLogin initiates an asynchronous browserless Codex OAuth login
@@ -298,17 +388,9 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 		return
 	}
 
-	email := strings.TrimSpace(req.Email)
-	if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
-		return
-	}
-	if req.Password == "" || len(req.Password) > 4096 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
-		return
-	}
-	if _, errMFA := codex.NormalizeAuthServiceMFASecret(req.MFASecret); errMFA != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": errMFA.Error()})
+	doCodex, doSIWC := resolveCodexAuthServiceLoginTargets(req)
+	if !doCodex && !doSIWC {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "at least one of login_codex or bind_siwc must be enabled"})
 		return
 	}
 
@@ -413,6 +495,47 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 		}
 	}
 
+	email := strings.TrimSpace(req.Email)
+	if email == "" && hasRecoveryTarget {
+		email = strings.TrimSpace(recoveryTarget.Email)
+	}
+	password := req.Password
+	mfaSecret := strings.TrimSpace(req.MFASecret)
+	if password == "" || mfaSecret == "" || email == "" {
+		m := h.ensureAuthServiceMaintainer()
+		if vault, errVault := m.getVault(baseCfg); errVault == nil {
+			lookupID := targetName
+			if hasRecoveryTarget && strings.TrimSpace(recoveryTarget.AuthID) != "" {
+				lookupID = recoveryTarget.AuthID
+			}
+			if vp, vs, errFind := vault.FindMatch(lookupID, email, expectedAccountID, true); errFind == nil && vp != nil {
+				if email == "" && strings.TrimSpace(vp.Email) != "" {
+					email = strings.TrimSpace(vp.Email)
+				}
+				if vs != nil {
+					if password == "" && vs.Password != "" {
+						password = vs.Password
+					}
+					if mfaSecret == "" && vs.MFASecret != "" {
+						mfaSecret = vs.MFASecret
+					}
+				}
+			}
+		}
+	}
+	if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
+		return
+	}
+	if password == "" || len(password) > 4096 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
+		return
+	}
+	if _, errMFA := codex.NormalizeAuthServiceMFASecret(mfaSecret); errMFA != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": errMFA.Error()})
+		return
+	}
+
 	// Resolve effective proxy: session proxy -> global proxy-url -> direct (proxy: null).
 	oauthCfg := h.oauthConfigWithProxy(sessionProxyURL)
 	effectiveProxyURL := ""
@@ -435,6 +558,134 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 	runner, errRunner := newCodexAuthServiceRunner(baseURL, serviceToken)
 	if errRunner != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errRunner.Error()})
+		return
+	}
+
+	bgCtx := PopulateAuthContext(context.Background(), c)
+	saveVault := shouldSaveForAutoRelogin(req.SaveForAutoRelogin)
+
+	if !doCodex && doSIWC {
+		state, errState := codex.GenerateAuthServiceState()
+		if errState != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate oauth session state"})
+			return
+		}
+		taskID := strings.ToLower(uuid.NewString())
+		if hasRecoveryTarget {
+			RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
+			oauthSessions.SetStage(state, "authorizing")
+			oauthSessions.MergeDetail(state, map[string]any{
+				"task_id":    taskID,
+				"proxy_mode": proxyMode,
+				"flow":       "siwc_bind",
+				"email":      email,
+				"account_id": expectedAccountID,
+			})
+			targetID := recoveryTarget.AuthID
+			go func() {
+				runCtx, cancelRun := context.WithCancel(bgCtx)
+				defer cancelRun()
+				go watchOAuthSessionCancel(runCtx, cancelRun, state, "codex")
+
+				tokenData, callbackRes, errBind := h.executeCodexAuthServiceSIWCBind(
+					runCtx,
+					runner,
+					oauthCfg,
+					targetID,
+					expectedAccountID,
+					email,
+					password,
+					mfaSecret,
+					agentName,
+					effectiveProxyURL,
+					taskID,
+					func(stage string) {
+						oauthSessions.SetStage(state, stage)
+					},
+				)
+				if errBind != nil {
+					if !IsOAuthSessionPending(state, "codex") {
+						_ = runner.CancelTask(context.Background(), taskID)
+						return
+					}
+					msg, detail := formatCodexAuthServiceError(errBind, proxyMode, effectiveProxyURL)
+					log.Warnf("codex auth-service SIWC-only recovery failed (task_id=%s target=%s): %s", taskID, targetID, msg)
+					oauthSessions.SetErrorWithDetail(state, msg, detail)
+					return
+				}
+				if !IsOAuthSessionPending(state, "codex") {
+					return
+				}
+				detail := map[string]any{
+					"siwc_bound":     true,
+					"siwc_client_id": tokenData.ClientID,
+				}
+				if callbackRes != nil && callbackRes.SelectedWorkspace != nil {
+					detail["selected_workspace"] = callbackRes.SelectedWorkspace
+					detail["selection_reason"] = callbackRes.SelectionReason
+					detail["candidate_count"] = callbackRes.CandidateCount
+				}
+				if saveVault {
+					m := h.ensureAuthServiceMaintainer()
+					if vault, errVault := m.getVault(oauthCfg); errVault == nil {
+						pwd := password
+						acct := expectedAccountID
+						pol := workspacePolicy
+						ag := agentName
+						maintainSIWC := true
+						enabled := true
+						upsertIn := codex.AuthServiceAccountUpsert{
+							AuthID:          targetID,
+							Email:           email,
+							Password:        &pwd,
+							AccountID:       &acct,
+							WorkspacePolicy: &pol,
+							AgentName:       &ag,
+							MaintainSIWC:    &maintainSIWC,
+							Enabled:         &enabled,
+							ResetFailure:    true,
+						}
+						if mfaSecret != "" {
+							mfa := mfaSecret
+							upsertIn.MFASecret = &mfa
+						}
+						if sessionProxyURL != "" {
+							px := sessionProxyURL
+							upsertIn.ProxyURL = &px
+						}
+						if existingAuth, okAuth := h.lookupAuthFile(targetID, ""); okAuth && existingAuth != nil && !codexMetadataHasOuterTokens(existingAuth.Metadata) {
+							maintainCodex := false
+							upsertIn.MaintainCodex = &maintainCodex
+						}
+						if _, errUpsert := vault.Upsert(upsertIn); errUpsert != nil {
+							log.Warnf("failed to persist auto-relogin SIWC profile for %s: %v", targetID, errUpsert)
+							detail["vault_saved"] = false
+							detail["vault_error"] = errUpsert.Error()
+						} else {
+							detail["vault_saved"] = true
+						}
+					} else {
+						detail["vault_saved"] = false
+						detail["vault_error"] = errVault.Error()
+					}
+				}
+				oauthSessions.MergeDetail(state, detail)
+				CompleteOAuthSessionWithAuth(state, targetID)
+				log.Infof("codex auth-service SIWC-only recovery succeeded (task_id=%s target=%s client_id=%s)", taskID, targetID, tokenData.ClientID)
+			}()
+			c.JSON(http.StatusOK, gin.H{
+				"status":         "ok",
+				"state":          state,
+				"task_id":        taskID,
+				"target_auth_id": targetID,
+				"stage":          "authorizing",
+				"proxy_mode":     proxyMode,
+				"flow":           "siwc_bind",
+			})
+			return
+		}
+
+		h.startStandaloneCodexAuthServiceSIWC(c, bgCtx, runner, oauthCfg, state, taskID, email, password, mfaSecret, workspacePolicy, expectedAccountID, agentName, sessionProxyURL, effectiveProxyURL, proxyMode, saveVault)
 		return
 	}
 
@@ -465,12 +716,11 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 		"proxy_mode": proxyMode,
 	})
 
-	bgCtx := PopulateAuthContext(context.Background(), c)
 	authReq := codex.AuthServiceRequest{
 		TaskID:            taskID,
 		Email:             email,
-		Password:          req.Password,
-		MFASecret:         req.MFASecret,
+		Password:          password,
+		MFASecret:         mfaSecret,
 		AuthURL:           authURL,
 		ProxyURL:          effectiveProxyURL,
 		WorkspacePolicy:   workspacePolicy,
@@ -600,58 +850,77 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 		}
 
 		saveAutoReloginProfile := func(authID string, maintainSIWC bool) {
-			if !req.SaveForAutoRelogin || strings.TrimSpace(authID) == "" {
+			if !saveVault || strings.TrimSpace(authID) == "" {
 				return
 			}
 			m := h.ensureAuthServiceMaintainer()
 			vault, errVault := m.getVault(oauthCfg)
 			if errVault != nil {
 				log.Warnf("failed to open auto-relogin vault for %s: %v", authID, errVault)
+				oauthSessions.MergeDetail(state, map[string]any{
+					"vault_saved": false,
+					"vault_error": errVault.Error(),
+				})
 				return
 			}
-			pwd := req.Password
-			mfa := req.MFASecret
+			pwd := password
 			acct := tokenStorage.AccountID
 			pol := workspacePolicy
 			ag := agentName
-			px := sessionProxyURL
 			maintainCodex := true
 			enabled := true
-			if _, errUpsert := vault.Upsert(codex.AuthServiceAccountUpsert{
+			upsertIn := codex.AuthServiceAccountUpsert{
 				AuthID:          authID,
 				Email:           email,
 				Password:        &pwd,
-				MFASecret:       &mfa,
 				AccountID:       &acct,
 				WorkspacePolicy: &pol,
 				AgentName:       &ag,
-				ProxyURL:        &px,
 				MaintainCodex:   &maintainCodex,
-				MaintainSIWC:    &maintainSIWC,
 				Enabled:         &enabled,
 				ResetFailure:    true,
-			}); errUpsert != nil {
-				log.Warnf("failed to persist auto-relogin profile for %s: %v", authID, errUpsert)
 			}
-		}
-
-		if !req.BindSIWC {
-			savedPath, okSaved := h.commitAndCompleteBuiltinOAuthSession(bgCtx, state, "codex", sessionProxyURL, record, "Failed to save authentication tokens", true)
-			if !okSaved {
+			if mfaSecret != "" {
+				mfa := mfaSecret
+				upsertIn.MFASecret = &mfa
+			}
+			if sessionProxyURL != "" {
+				px := sessionProxyURL
+				upsertIn.ProxyURL = &px
+			}
+			if maintainSIWC {
+				siwcFlag := true
+				upsertIn.MaintainSIWC = &siwcFlag
+			}
+			if _, errUpsert := vault.Upsert(upsertIn); errUpsert != nil {
+				log.Warnf("failed to persist auto-relogin profile for %s: %v", authID, errUpsert)
+				oauthSessions.MergeDetail(state, map[string]any{
+					"vault_saved": false,
+					"vault_error": errUpsert.Error(),
+				})
 				return
 			}
-			saveAutoReloginProfile(record.ID, false)
-			log.Infof("codex auth-service login succeeded (task_id=%s account_id=%s saved=%s)", taskID, tokenStorage.AccountID, savedPath)
-			return
+			oauthSessions.MergeDetail(state, map[string]any{
+				"vault_saved": true,
+			})
 		}
 
-		// Combined Codex + SIWC flow: persist the Codex credential first, then bind SIWC
-		// before completing the OAuth session so callers observe full progress.
+		// Persist the Codex credential first, then save credentials to the vault before completing
+		// the OAuth session so callers immediately observe the enrolled profile on status=ok.
 		savedPath, savedGrantHash, hadPrevAuth, prevVersion, prevEpoch, adopted, adoptedVersion, adoptedEpoch, adoptErr, verifyErr, okSaved := h.persistCodexAuthBeforeSIWC(bgCtx, state, sessionProxyURL, record)
 		if !okSaved {
 			return
 		}
-		saveAutoReloginProfile(record.ID, true)
+		saveAutoReloginProfile(record.ID, doSIWC)
+
+		if !doSIWC {
+			if errGuard := claimOAuthSessionCommit(state, "codex"); errGuard != nil {
+				return
+			}
+			CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+			log.Infof("codex auth-service login succeeded (task_id=%s account_id=%s saved=%s)", taskID, tokenStorage.AccountID, savedPath)
+			return
+		}
 
 		if !IsOAuthSessionPending(state, "codex") {
 			return
@@ -665,8 +934,8 @@ func (h *Handler) StartCodexAuthServiceLogin(c *gin.Context) {
 			record.ID,
 			tokenStorage.AccountID,
 			email,
-			req.Password,
-			req.MFASecret,
+			password,
+			mfaSecret,
 			agentName,
 			effectiveProxyURL,
 			siwcTaskID,
@@ -999,22 +1268,269 @@ func (h *Handler) executeCodexAuthServiceSIWCBind(
 	return tokenData, callbackRes, nil
 }
 
+func (h *Handler) executeStandaloneCodexAuthServiceSIWC(
+	ctx context.Context,
+	runner codexAuthServiceRunner,
+	cfg *config.Config,
+	email, password, mfaSecret, workspacePolicy, expectedAccountID, agentName, effectiveProxyURL, taskID string,
+	onProgress func(stage string),
+) (*codex.CodexSIWCTokenData, *codex.VerifiedCodexIdentity, *codex.AuthServiceCallbackResult, error) {
+	if cfg == nil {
+		return nil, nil, nil, &codex.AuthServiceError{Code: "configuration_invalid", Message: "configuration unavailable"}
+	}
+	siwcSession, errSession := codex.NewAuthServiceSIWCExchangeSession("", codex.SIWCRedirectURI, time.Now())
+	if errSession != nil {
+		return nil, nil, nil, errSession
+	}
+	h.mu.Lock()
+	factory := h.siwcOAuthFactory
+	h.mu.Unlock()
+	var siwcService siwcOAuthService = codex.NewCodexAuthWithProxyURL(cfg, effectiveProxyURL)
+	if factory != nil {
+		siwcService = factory(cfg, effectiveProxyURL)
+	}
+	authURL, errURL := siwcService.GenerateSIWCAuthURL(siwcSession.State, siwcSession.Nonce, siwcSession.DeviceID, siwcSession.RedirectURI, siwcSession.PKCE)
+	if errURL != nil {
+		return nil, nil, nil, errURL
+	}
+	if strings.TrimSpace(workspacePolicy) == "" {
+		workspacePolicy = cfg.Codex.AuthService.EffectiveWorkspacePolicy()
+	}
+	siwcReq := codex.AuthServiceRequest{
+		TaskID:            taskID,
+		Email:             email,
+		Password:          password,
+		MFASecret:         mfaSecret,
+		AuthURL:           authURL,
+		ProxyURL:          effectiveProxyURL,
+		WorkspacePolicy:   workspacePolicy,
+		ExpectedAccountID: expectedAccountID,
+		AgentName:         agentName,
+		ExpiresAt:         siwcSession.ExpiresAt,
+	}
+	callbackRes, errAuth := runner.AuthenticateSIWC(ctx, siwcReq, siwcSession.State, siwcSession.RedirectURI, codex.AuthServiceOptions{
+		OnProgress: onProgress,
+	})
+	if errAuth != nil {
+		return nil, nil, nil, errAuth
+	}
+	if onProgress != nil {
+		onProgress("exchanging_token")
+	}
+	tokenData, errExchange := siwcSession.Exchange(ctx, callbackRes.CallbackURL, func(exCtx context.Context, code, issuedClientID, redirectURI, devID string, pkce *codex.PKCECodes) (*codex.CodexSIWCTokenData, error) {
+		return siwcService.ExchangeSIWCCodeForTokens(exCtx, code, issuedClientID, redirectURI, devID, pkce)
+	}, time.Now())
+	if errExchange != nil {
+		return nil, nil, callbackRes, errExchange
+	}
+	if onProgress != nil {
+		onProgress("verifying_identity")
+	}
+	verifyAccountID := expectedAccountID
+	if callbackRes.SelectedWorkspace != nil && strings.TrimSpace(callbackRes.SelectedWorkspace.ID) != "" {
+		verifyAccountID = strings.TrimSpace(callbackRes.SelectedWorkspace.ID)
+	}
+	var verifyHTTPClient *http.Client
+	if provider, okClient := siwcService.(interface{ HTTPClient() *http.Client }); okClient {
+		verifyHTTPClient = provider.HTTPClient()
+	}
+	verifyCtx, cancelVerify := context.WithTimeout(ctx, 30*time.Second)
+	verifiedIdentity, errVerify := verifyCodexAuthServiceSIWCIDToken(verifyCtx, verifyHTTPClient, tokenData.IDToken, tokenData.ClientID, siwcSession.Nonce, email, verifyAccountID)
+	cancelVerify()
+	if errVerify != nil {
+		return nil, nil, callbackRes, errVerify
+	}
+	return tokenData, verifiedIdentity, callbackRes, nil
+}
+
+func (h *Handler) startStandaloneCodexAuthServiceSIWC(
+	c *gin.Context,
+	bgCtx context.Context,
+	runner codexAuthServiceRunner,
+	oauthCfg *config.Config,
+	state, taskID, email, password, mfaSecret, workspacePolicy, expectedAccountID, agentName, sessionProxyURL, effectiveProxyURL, proxyMode string,
+	saveVault bool,
+) {
+	RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
+	oauthSessions.SetStage(state, "authorizing")
+	oauthSessions.MergeDetail(state, map[string]any{
+		"task_id":    taskID,
+		"proxy_mode": proxyMode,
+		"flow":       "siwc_only",
+		"email":      email,
+	})
+
+	go func() {
+		runCtx, cancelRun := context.WithCancel(bgCtx)
+		defer cancelRun()
+		go watchOAuthSessionCancel(runCtx, cancelRun, state, "codex")
+
+		tokenData, verifiedIdentity, callbackRes, errAuth := h.executeStandaloneCodexAuthServiceSIWC(
+			runCtx,
+			runner,
+			oauthCfg,
+			email,
+			password,
+			mfaSecret,
+			workspacePolicy,
+			expectedAccountID,
+			agentName,
+			effectiveProxyURL,
+			taskID,
+			func(stage string) {
+				oauthSessions.SetStage(state, stage)
+			},
+		)
+		if errAuth != nil {
+			if !IsOAuthSessionPending(state, "codex") {
+				_ = runner.CancelTask(context.Background(), taskID)
+				return
+			}
+			msg, detail := formatCodexAuthServiceError(errAuth, proxyMode, effectiveProxyURL)
+			log.Warnf("codex auth-service standalone SIWC login failed (task_id=%s proxy_mode=%s): %s", taskID, proxyMode, msg)
+			oauthSessions.SetErrorWithDetail(state, msg, detail)
+			return
+		}
+		if !IsOAuthSessionPending(state, "codex") {
+			return
+		}
+
+		oauthSessions.SetStage(state, "saving_credential")
+		emailHint := email
+		accountHint := expectedAccountID
+		planHint := ""
+		if callbackRes != nil && callbackRes.SelectedWorkspace != nil && strings.TrimSpace(callbackRes.SelectedWorkspace.ID) != "" {
+			accountHint = strings.TrimSpace(callbackRes.SelectedWorkspace.ID)
+		}
+		if verifiedIdentity != nil {
+			if strings.TrimSpace(verifiedIdentity.Email) != "" {
+				emailHint = strings.TrimSpace(verifiedIdentity.Email)
+			}
+			if strings.TrimSpace(verifiedIdentity.AccountID) != "" {
+				accountHint = strings.TrimSpace(verifiedIdentity.AccountID)
+			}
+			if strings.TrimSpace(verifiedIdentity.PlanType) != "" {
+				planHint = strings.TrimSpace(verifiedIdentity.PlanType)
+			}
+		}
+
+		record, resolvedEmail, resolvedAccountID, resolvedPlanType := buildStandaloneSIWCCodexAuthRecord(tokenData, emailHint, accountHint, planHint)
+		if record == nil {
+			oauthSessions.SetErrorWithDetail(state, "Failed to build standalone SIWC credential", nil)
+			return
+		}
+		if callbackRes != nil && callbackRes.SelectedWorkspace != nil {
+			record.Metadata["workspace_kind"] = callbackRes.SelectedWorkspace.Kind
+			record.Metadata["workspace_selection_reason"] = callbackRes.SelectionReason
+		}
+
+		detail := map[string]any{
+			"flow":           "siwc_only",
+			"email":          resolvedEmail,
+			"account_id":     resolvedAccountID,
+			"plan_type":      resolvedPlanType,
+			"siwc_bound":     true,
+			"siwc_client_id": tokenData.ClientID,
+		}
+		if callbackRes != nil && callbackRes.SelectedWorkspace != nil {
+			detail["selected_workspace"] = callbackRes.SelectedWorkspace
+			detail["selection_reason"] = callbackRes.SelectionReason
+			detail["candidate_count"] = callbackRes.CandidateCount
+		}
+		oauthSessions.MergeDetail(state, detail)
+
+		savedPath, savedGrantHash, hadPrevAuth, prevVersion, prevEpoch, adopted, adoptedVersion, adoptedEpoch, adoptErr, verifyErr, okSaved := h.persistCodexAuthBeforeSIWC(bgCtx, state, sessionProxyURL, record)
+		if !okSaved {
+			return
+		}
+
+		if saveVault {
+			m := h.ensureAuthServiceMaintainer()
+			if vault, errVault := m.getVault(oauthCfg); errVault == nil {
+				pwd := password
+				acct := resolvedAccountID
+				pol := workspacePolicy
+				ag := agentName
+				maintainCodex := false
+				maintainSIWC := true
+				enabled := true
+				upsertIn := codex.AuthServiceAccountUpsert{
+					AuthID:          record.ID,
+					Email:           firstNonEmpty(resolvedEmail, email),
+					Password:        &pwd,
+					AccountID:       &acct,
+					WorkspacePolicy: &pol,
+					AgentName:       &ag,
+					MaintainCodex:   &maintainCodex,
+					MaintainSIWC:    &maintainSIWC,
+					Enabled:         &enabled,
+					ResetFailure:    true,
+				}
+				if mfaSecret != "" {
+					mfa := mfaSecret
+					upsertIn.MFASecret = &mfa
+				}
+				if sessionProxyURL != "" {
+					px := sessionProxyURL
+					upsertIn.ProxyURL = &px
+				}
+				if _, errUpsert := vault.Upsert(upsertIn); errUpsert != nil {
+					log.Warnf("failed to persist standalone SIWC vault profile for %s: %v", record.ID, errUpsert)
+					oauthSessions.MergeDetail(state, map[string]any{
+						"vault_saved": false,
+						"vault_error": errUpsert.Error(),
+					})
+				} else {
+					oauthSessions.MergeDetail(state, map[string]any{
+						"vault_saved": true,
+					})
+				}
+			} else {
+				oauthSessions.MergeDetail(state, map[string]any{
+					"vault_saved": false,
+					"vault_error": errVault.Error(),
+				})
+			}
+		}
+
+		if errGuard := claimOAuthSessionCommit(state, "codex"); errGuard != nil {
+			return
+		}
+		CompleteOAuthSessionWithOutcome(state, record.ID, savedGrantHash, strings.TrimSpace(savedPath) != "", adopted, hadPrevAuth, prevVersion, prevEpoch, adoptedVersion, adoptedEpoch, adoptErr, verifyErr)
+		log.Infof("codex auth-service standalone SIWC login succeeded (task_id=%s account_id=%s saved=%s client_id=%s)", taskID, resolvedAccountID, savedPath, tokenData.ClientID)
+	}()
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":     "ok",
+		"state":      state,
+		"task_id":    taskID,
+		"stage":      "authorizing",
+		"proxy_mode": proxyMode,
+		"flow":       "siwc_only",
+		"standalone": true,
+	})
+}
+
 type codexAuthServiceSIWCBindRequest struct {
 	Name               string `json:"name"`
 	TargetAuthID       string `json:"target_auth_id"`
 	AuthID             string `json:"auth_id"`
 	AuthIndex          string `json:"auth_index"`
+	Standalone         bool   `json:"standalone"`
 	Email              string `json:"email"`
 	Password           string `json:"password"`
 	MFASecret          string `json:"mfa_secret"`
+	WorkspacePolicy    string `json:"workspace_policy"`
+	ExpectedAccountID  string `json:"expected_account_id"`
 	AgentName          string `json:"agent_name"`
-	SaveForAutoRelogin bool   `json:"save_for_auto_relogin"`
+	SaveForAutoRelogin *bool  `json:"save_for_auto_relogin"`
 	ProxyURL           string `json:"proxy_url"`
 	ProxyURLKebab      string `json:"proxy-url"`
 }
 
 // StartCodexAuthServiceSIWCBind initiates an asynchronous browserless SIWC binding
-// for an existing file-backed Codex OAuth credential via codex-auth-service (POST /v2/siwc).
+// for an existing file-backed Codex OAuth credential (or standalone SIWC-only credential
+// when standalone=true) via codex-auth-service (POST /v2/siwc).
 func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 	rawBody, errRead := io.ReadAll(io.LimitReader(c.Request.Body, 64*1024))
 	if errRead != nil {
@@ -1050,8 +1566,111 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 
 	targetName := firstNonEmpty(strings.TrimSpace(req.Name), strings.TrimSpace(req.TargetAuthID), strings.TrimSpace(req.AuthID))
 	targetAuthIndex := strings.TrimSpace(req.AuthIndex)
-	if targetName == "" && targetAuthIndex == "" {
+	if targetName == "" && targetAuthIndex == "" && !req.Standalone {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "name or auth_index is required"})
+		return
+	}
+	if req.Standalone && (targetName != "" || targetAuthIndex != "") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "standalone cannot be combined with name or auth_index"})
+		return
+	}
+
+	if req.Standalone {
+		policyInput := strings.TrimSpace(req.WorkspacePolicy)
+		if policyInput == "" {
+			policyInput = authSvcCfg.EffectiveWorkspacePolicy()
+		}
+		workspacePolicy, errPolicy := codex.NormalizeAuthServiceWorkspacePolicy(policyInput)
+		if errPolicy != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errPolicy.Error()})
+			return
+		}
+		expectedAccountID, errAccount := codex.ValidateAuthServiceExpectedAccountID(req.ExpectedAccountID)
+		if errAccount != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errAccount.Error()})
+			return
+		}
+		agentName, errAgent := codex.ValidateAuthServiceAgentName(req.AgentName)
+		if errAgent != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errAgent.Error()})
+			return
+		}
+		rawProxySnake := strings.TrimSpace(req.ProxyURL)
+		rawProxyKebab := strings.TrimSpace(req.ProxyURLKebab)
+		if rawProxySnake != "" && rawProxyKebab != "" && rawProxySnake != rawProxyKebab {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+			return
+		}
+		rawSessionProxy := rawProxySnake
+		if rawSessionProxy == "" {
+			rawSessionProxy = rawProxyKebab
+		}
+		sessionProxyURL, errProxy := validateOAuthSessionProxyURL(rawSessionProxy)
+		if errProxy != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_url"})
+			return
+		}
+
+		email := strings.TrimSpace(req.Email)
+		password := req.Password
+		mfaSecret := strings.TrimSpace(req.MFASecret)
+		if password == "" || mfaSecret == "" {
+			m := h.ensureAuthServiceMaintainer()
+			if vault, errVault := m.getVault(baseCfg); errVault == nil {
+				if vp, vs, errFind := vault.FindMatch("", email, expectedAccountID, true); errFind == nil && vp != nil && vs != nil {
+					if password == "" && vs.Password != "" {
+						password = vs.Password
+					}
+					if mfaSecret == "" && vs.MFASecret != "" {
+						mfaSecret = vs.MFASecret
+					}
+				}
+			}
+		}
+		if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
+			return
+		}
+		if password == "" || len(password) > 4096 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
+			return
+		}
+		if _, errMFA := codex.NormalizeAuthServiceMFASecret(mfaSecret); errMFA != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errMFA.Error()})
+			return
+		}
+
+		oauthCfg := h.oauthConfigWithProxy(sessionProxyURL)
+		effectiveProxyURL := ""
+		if oauthCfg != nil {
+			effectiveProxyURL = strings.TrimSpace(oauthCfg.ProxyURL)
+		}
+		proxyMode := "direct"
+		if sessionProxyURL != "" {
+			proxyMode = "session_proxy"
+		} else if effectiveProxyURL != "" {
+			proxyMode = "global_proxy"
+		}
+		if effectiveProxyURL != "" {
+			if _, errResolved := codex.ResolveAuthServiceProxy(effectiveProxyURL, nil); errResolved != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "configured proxy URL is unsupported by codex-auth-service"})
+				return
+			}
+		}
+
+		runner, errRunner := newCodexAuthServiceRunner(baseURL, serviceToken)
+		if errRunner != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": errRunner.Error()})
+			return
+		}
+		state, errState := codex.GenerateAuthServiceState()
+		if errState != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to generate oauth session state"})
+			return
+		}
+		taskID := strings.ToLower(uuid.NewString())
+		bgCtx := PopulateAuthContext(context.Background(), c)
+		h.startStandaloneCodexAuthServiceSIWC(c, bgCtx, runner, oauthCfg, state, taskID, email, password, mfaSecret, workspacePolicy, expectedAccountID, agentName, sessionProxyURL, effectiveProxyURL, proxyMode, shouldSaveForAutoRelogin(req.SaveForAutoRelogin))
 		return
 	}
 
@@ -1078,6 +1697,12 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 		return
 	}
 
+	targetAccountID, _ := target.Metadata["account_id"].(string)
+	if strings.TrimSpace(targetAccountID) == "" {
+		targetAccountID, _ = diskMeta["account_id"].(string)
+	}
+	targetAccountID = strings.TrimSpace(targetAccountID)
+
 	email := strings.TrimSpace(req.Email)
 	if email == "" {
 		targetEmail, _ := authIdentityEmailAndAccountID(target)
@@ -1086,15 +1711,35 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 		}
 		email = strings.TrimSpace(targetEmail)
 	}
+	password := req.Password
+	mfaSecret := strings.TrimSpace(req.MFASecret)
+	if password == "" || mfaSecret == "" || email == "" {
+		m := h.ensureAuthServiceMaintainer()
+		if vault, errVault := m.getVault(baseCfg); errVault == nil {
+			if vp, vs, errFind := vault.FindMatch(target.ID, email, targetAccountID, true); errFind == nil && vp != nil {
+				if email == "" && strings.TrimSpace(vp.Email) != "" {
+					email = strings.TrimSpace(vp.Email)
+				}
+				if vs != nil {
+					if password == "" && vs.Password != "" {
+						password = vs.Password
+					}
+					if mfaSecret == "" && vs.MFASecret != "" {
+						mfaSecret = vs.MFASecret
+					}
+				}
+			}
+		}
+	}
 	if email == "" || len(email) > 320 || !strings.Contains(email, "@") {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "valid email is required"})
 		return
 	}
-	if req.Password == "" || len(req.Password) > 4096 {
+	if password == "" || len(password) > 4096 {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "password is required"})
 		return
 	}
-	if _, errMFA := codex.NormalizeAuthServiceMFASecret(req.MFASecret); errMFA != nil {
+	if _, errMFA := codex.NormalizeAuthServiceMFASecret(mfaSecret); errMFA != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": errMFA.Error()})
 		return
 	}
@@ -1157,10 +1802,6 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 		return
 	}
 	taskID := strings.ToLower(uuid.NewString())
-	targetAccountID, _ := target.Metadata["account_id"].(string)
-	if strings.TrimSpace(targetAccountID) == "" {
-		targetAccountID, _ = diskMeta["account_id"].(string)
-	}
 
 	RegisterOAuthSessionWithProxy(state, "codex", sessionProxyURL)
 	oauthSessions.SetStage(state, "authorizing")
@@ -1169,12 +1810,13 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 		"proxy_mode": proxyMode,
 		"flow":       "siwc_bind",
 		"email":      email,
-		"account_id": strings.TrimSpace(targetAccountID),
+		"account_id": targetAccountID,
 	})
 
 	bgCtx := PopulateAuthContext(context.Background(), c)
 	targetID := target.ID
 	oauthCfg := h.oauthConfigWithProxy(effectiveProxyURL)
+	saveVault := shouldSaveForAutoRelogin(req.SaveForAutoRelogin)
 
 	go func() {
 		runCtx, cancelRun := context.WithCancel(bgCtx)
@@ -1186,10 +1828,10 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 			runner,
 			oauthCfg,
 			targetID,
-			strings.TrimSpace(targetAccountID),
+			targetAccountID,
 			email,
-			req.Password,
-			req.MFASecret,
+			password,
+			mfaSecret,
 			agentName,
 			effectiveProxyURL,
 			taskID,
@@ -1219,12 +1861,11 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 			detail["selection_reason"] = callbackRes.SelectionReason
 			detail["candidate_count"] = callbackRes.CandidateCount
 		}
-		if req.SaveForAutoRelogin {
+		if saveVault {
 			m := h.ensureAuthServiceMaintainer()
 			if vault, errVault := m.getVault(oauthCfg); errVault == nil {
-				pwd := req.Password
-				mfa := req.MFASecret
-				acct := strings.TrimSpace(targetAccountID)
+				pwd := password
+				acct := targetAccountID
 				ag := agentName
 				maintainSIWC := true
 				enabled := true
@@ -1232,12 +1873,15 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 					AuthID:       targetID,
 					Email:        email,
 					Password:     &pwd,
-					MFASecret:    &mfa,
 					AccountID:    &acct,
 					AgentName:    &ag,
 					MaintainSIWC: &maintainSIWC,
 					Enabled:      &enabled,
 					ResetFailure: true,
+				}
+				if mfaSecret != "" {
+					mfa := mfaSecret
+					upsertIn.MFASecret = &mfa
 				}
 				if sessionProxyURL != "" {
 					px := sessionProxyURL
@@ -1245,7 +1889,14 @@ func (h *Handler) StartCodexAuthServiceSIWCBind(c *gin.Context) {
 				}
 				if _, errUpsert := vault.Upsert(upsertIn); errUpsert != nil {
 					log.Warnf("failed to persist auto-relogin SIWC profile for %s: %v", targetID, errUpsert)
+					detail["vault_saved"] = false
+					detail["vault_error"] = errUpsert.Error()
+				} else {
+					detail["vault_saved"] = true
 				}
+			} else {
+				detail["vault_saved"] = false
+				detail["vault_error"] = errVault.Error()
 			}
 		}
 		oauthSessions.MergeDetail(state, detail)

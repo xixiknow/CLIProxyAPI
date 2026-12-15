@@ -33,7 +33,12 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 	m.mu.RLock()
 	base := m.auths[id].Clone()
 	m.mu.RUnlock()
-	if base == nil || base.RegistrationEpoch != expectedEpoch || !strings.EqualFold(strings.TrimSpace(base.Provider), "codex") || !codexBindingHasOuter(base.Metadata) {
+	if base == nil || base.RegistrationEpoch != expectedEpoch || !strings.EqualFold(strings.TrimSpace(base.Provider), "codex") {
+		return nil, fmt.Errorf("bind SIWC: target is missing, changed, or not a Codex OAuth credential")
+	}
+	baseHasOuter := codexBindingHasOuter(base.Metadata)
+	baseHasSIWC := codexBindingHasSIWC(base.Metadata)
+	if !baseHasOuter && !baseHasSIWC {
 		return nil, fmt.Errorf("bind SIWC: target is missing, changed, or not a Codex OAuth credential")
 	}
 	path, err := m.codexBindingPath(base)
@@ -59,7 +64,7 @@ func (m *Manager) BindCodexSIWC(ctx context.Context, id string, expectedEpoch ui
 			return fmt.Errorf("bind SIWC: read backing file: %w", errRead)
 		}
 		var disk map[string]any
-		if json.Unmarshal(data, &disk) != nil || !codexBindingHasOuter(disk) {
+		if json.Unmarshal(data, &disk) != nil || (baseHasOuter && !codexBindingHasOuter(disk)) || (!baseHasOuter && !codexBindingHasSIWC(disk)) {
 			return fmt.Errorf("bind SIWC: invalid Codex OAuth file")
 		}
 		kind, _ := disk["type"].(string)
@@ -176,6 +181,20 @@ func codexBindingHasOuter(metadata map[string]any) bool {
 	access, _ := metadata["access_token"].(string)
 	refresh, _ := metadata["refresh_token"].(string)
 	return strings.TrimSpace(access) != "" && strings.TrimSpace(refresh) != ""
+}
+
+func codexBindingHasSIWC(metadata map[string]any) bool {
+	if metadata == nil {
+		return false
+	}
+	siwc, ok := metadata["siwc"].(map[string]any)
+	if !ok || len(siwc) == 0 {
+		return false
+	}
+	access, _ := siwc["access_token"].(string)
+	refresh, _ := siwc["refresh_token"].(string)
+	clientID, _ := siwc["client_id"].(string)
+	return strings.TrimSpace(clientID) != "" && (strings.TrimSpace(access) != "" || strings.TrimSpace(refresh) != "")
 }
 
 // Resolve confinement again at commit, not just when the management flow starts.

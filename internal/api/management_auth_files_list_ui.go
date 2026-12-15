@@ -1596,6 +1596,62 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     return sDate + ' ' + sTime + '–' + eTime;
   }
 
+  function vaultBaseName(raw) {
+    var s = String(raw || '').trim();
+    if (!s) return '';
+    var idx = Math.max(s.lastIndexOf('/'), s.lastIndexOf('\\'));
+    return idx >= 0 ? s.slice(idx + 1) : s;
+  }
+
+  function matchVaultProfileForFile(profiles, f) {
+    if (!Array.isArray(profiles) || !profiles.length || !f) return null;
+    var fName = String(f.name || '').trim();
+    var fId = String(f.id || '').trim();
+    var fEmail = String(f.email || '').trim().toLowerCase();
+    var fAcct = (f.id_token && f.id_token.chatgpt_account_id) ? String(f.id_token.chatgpt_account_id).trim() : '';
+
+    // 1. Exact auth_id match
+    for (var i = 0; i < profiles.length; i++) {
+      var p = profiles[i];
+      if (p && ((fName && p.auth_id === fName) || (fId && p.auth_id === fId))) return p;
+    }
+    // 2. Case-insensitive auth_id / basename match
+    var fNameLow = fName.toLowerCase();
+    var fIdLow = fId.toLowerCase();
+    var fBaseLow = vaultBaseName(fName || fId).toLowerCase();
+    for (var j = 0; j < profiles.length; j++) {
+      var p2 = profiles[j];
+      if (!p2 || !p2.auth_id) continue;
+      var pidLow = String(p2.auth_id).trim().toLowerCase();
+      var pBaseLow = vaultBaseName(p2.auth_id).toLowerCase();
+      if ((fNameLow && pidLow === fNameLow) || (fIdLow && pidLow === fIdLow) || (fBaseLow && pBaseLow === fBaseLow)) {
+        return p2;
+      }
+    }
+    // 3. Case-insensitive email + exact account_id match
+    if (fEmail && fAcct) {
+      for (var k = 0; k < profiles.length; k++) {
+        var p3 = profiles[k];
+        if (p3 && String(p3.email || '').trim().toLowerCase() === fEmail && String(p3.account_id || '').trim() === fAcct) {
+          return p3;
+        }
+      }
+    }
+    // 4. Case-insensitive email match (preferring one with saved password)
+    if (fEmail) {
+      var fallback = null;
+      for (var m = 0; m < profiles.length; m++) {
+        var p4 = profiles[m];
+        if (p4 && String(p4.email || '').trim().toLowerCase() === fEmail) {
+          if (p4.has_password) return p4;
+          if (!fallback) fallback = p4;
+        }
+      }
+      if (fallback) return fallback;
+    }
+    return null;
+  }
+
   function startReloginFlow(f) {
     if (!f) return;
     stopReloginPoll();
@@ -1623,7 +1679,8 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         mfa_secret: '',
         workspace_policy: 'auto',
         expected_account_id: expectedAcct,
-        bind_siwc: Boolean(f.siwc_bound || f.use_siwc),
+        login_codex: f.siwc_only !== true,
+        bind_siwc: Boolean(f.siwc_only || f.siwc_bound || f.use_siwc),
         save_for_auto_relogin: true,
         proxy_url: ''
       },
@@ -1668,16 +1725,20 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         targetModal.autoForm.workspace_policy = cfg.workspace_policy;
       }
       var profiles = accData && Array.isArray(accData.accounts) ? accData.accounts : [];
-      var matched = null;
-      for (var i = 0; i < profiles.length; i++) {
-        var p = profiles[i];
-        if (p && (p.auth_id === f.name || p.auth_id === f.id)) {
-          matched = p;
-          break;
+      var matched = matchVaultProfileForFile(profiles, f);
+      targetModal.vaultProfile = matched;
+      if (matched) {
+        if (!targetModal.autoForm.email && matched.email) {
+          targetModal.autoForm.email = matched.email;
+        }
+        if (matched.workspace_policy) {
+          targetModal.autoForm.workspace_policy = matched.workspace_policy;
+        }
+        if (!targetModal.autoForm.proxy_url && matched.proxy_url) {
+          targetModal.autoForm.proxy_url = matched.proxy_url;
         }
       }
-      targetModal.vaultProfile = matched;
-      if (targetModal.authSvcConfigured && matched) {
+      if (targetModal.authSvcConfigured && matched && matched.has_password) {
         targetModal.mode = 'vault';
       } else if (targetModal.authSvcConfigured) {
         targetModal.mode = 'auto';
@@ -1789,7 +1850,14 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     var f = m.file;
     var email = String(m.autoForm.email || '').trim();
     var password = String(m.autoForm.password || '');
-    if (!email || !password) {
+    var hasVaultPwd = Boolean(m.vaultProfile && m.vaultProfile.has_password);
+    if (!m.autoForm.login_codex && !m.autoForm.bind_siwc) {
+      m.autoMsg = '请至少勾选一项重登目标（Codex 或 SIWC）';
+      m.autoErr = true;
+      renderModal();
+      return;
+    }
+    if (!email || (!password && !hasVaultPwd)) {
       m.autoMsg = '请填写账号邮箱和密码';
       m.autoErr = true;
       renderModal();
@@ -1810,6 +1878,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       mfa_secret: String(m.autoForm.mfa_secret || '').trim(),
       workspace_policy: m.autoForm.workspace_policy || 'auto',
       expected_account_id: String(m.autoForm.expected_account_id || '').trim(),
+      login_codex: Boolean(m.autoForm.login_codex),
       bind_siwc: Boolean(m.autoForm.bind_siwc),
       save_for_auto_relogin: Boolean(m.autoForm.save_for_auto_relogin)
     };
@@ -1895,11 +1964,26 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         if (data.status === 'ok') {
           m.autoForm.password = '';
           m.autoForm.mfa_secret = '';
-          m.autoMsg = '自动重登成功，凭据已恢复并刷新';
+          m.autoMsg = data.vault_saved === true
+            ? '自动重登成功，凭据已恢复并已记录到保险库'
+            : '自动重登成功，凭据已恢复并刷新';
           m.autoErr = false;
           state.dirtyForCardSync = true;
           addToast(getPrimaryIdentity(m.file).primary + ' 自动重登成功', 'success');
           fetchCredentials(true);
+          if (m.autoForm.save_for_auto_relogin || data.vault_saved === true) {
+            rawFetch('/v8/management/oauth/codex-auth-service/accounts', {
+              method: 'GET',
+              headers: { Accept: 'application/json' }
+            }).then(function (r) { return r.ok ? r.json() : null; }).then(function (accData) {
+              if (state.modal !== m || !accData) return;
+              var matched = matchVaultProfileForFile(accData.accounts || [], m.file);
+              if (matched) {
+                m.vaultProfile = matched;
+                renderModal();
+              }
+            }).catch(function () {});
+          }
         } else {
           m.autoMsg = '自动重登失败: ' + (data.error || 'unknown error');
           m.autoErr = true;
@@ -1952,7 +2036,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
       body: JSON.stringify({
-        auth_id: f.name,
+        auth_id: f.id || f.name,
         name: f.name,
         mode: m.vaultMode || 'auto'
       })
@@ -1986,13 +2070,7 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
       }).then(function (r) { return r.ok ? r.json() : null; }).then(function (data) {
         if (state.modal !== m) return;
         var list = data && Array.isArray(data.accounts) ? data.accounts : [];
-        var found = null;
-        for (var i = 0; i < list.length; i++) {
-          if (list[i] && (list[i].auth_id === m.file.name || list[i].auth_id === m.file.id)) {
-            found = list[i];
-            break;
-          }
-        }
+        var found = matchVaultProfileForFile(list, m.file);
         if (found) m.vaultProfile = found;
         if (found && found.in_flight && attempt < 45) {
           m.vaultMsg = '托管重登执行中 (' + (attempt + 1) + ')...';
@@ -2560,8 +2638,9 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
     if (f.siwc_bound === true || (f.siwc_status && f.siwc_status !== 'off')) {
       var isOk = f.siwc_status === 'valid';
       if (!compact) {
-        extraTags += '<span class="cpa-afl-siwc-tag ' + (isOk ? 'ok' : 'err') + '" title="' + (f.use_siwc ? '已开启 SIWC（测活仅走 SIWC）' : 'SIWC 已绑定') + '">' +
-          (f.use_siwc ? 'SIWC·启 ' : 'SIWC ') + (isOk ? '有效' : escapeHtml(f.siwc_status || '失效')) + '</span>';
+        var siwcPrefix = f.siwc_only ? '仅 SIWC ' : (f.use_siwc ? 'SIWC·启 ' : 'SIWC ');
+        extraTags += '<span class="cpa-afl-siwc-tag ' + (isOk ? 'ok' : 'err') + '" title="' + (f.siwc_only ? '独立 SIWC 凭据（无外层 Codex OAuth）' : (f.use_siwc ? '已开启 SIWC（测活仅走 SIWC）' : 'SIWC 已绑定')) + '">' +
+          siwcPrefix + (isOk ? '有效' : escapeHtml(f.siwc_status || '失效')) + '</span>';
       }
     }
     var vr = state.verifyResults[key];
@@ -3476,9 +3555,10 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         } else {
           var vp = m.vaultProfile;
           var vStatus = vp.in_flight ? '重登中' : (vp.last_error ? ('上次报错: ' + vp.last_error) : (vp.enabled === false ? '已停用自动维护' : '已托管就绪'));
+          var vCredSummary = (vp.has_password ? '已记录密码' : '未记录密码') + (vp.has_mfa_secret ? ' + TOTP MFA' : '');
           body = modeTabsHtml +
             '<div class="cpa-afl-notice ' + (vp.last_error ? 'warn' : 'ok') + '">' +
-              '<div><strong>保险库账号：</strong><span class="cpa-afl-mono">' + escapeHtml(vp.email || m.file.email || m.file.name) + '</span></div>' +
+              '<div><strong>保险库账号：</strong><span class="cpa-afl-mono">' + escapeHtml(vp.email || m.file.email || m.file.name) + '</span> · <span>' + escapeHtml(vCredSummary) + '</span></div>' +
               '<div style="margin-top:3px;font-size:11.5px;">状态：' + escapeHtml(vStatus) + ' · 维护 Codex: ' + (vp.maintain_codex !== false ? '开' : '关') + ' · 维护 SIWC: ' + (vp.maintain_siwc ? '开' : '关') + '</div>' +
             '</div>' +
             '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">重登模式</span>' +
@@ -3495,25 +3575,29 @@ const managementAuthFilesListUIScript = `<script id="cpa-auth-files-list-ui">
         }
       } else if (m.isCodex && m.mode === 'auto') {
         var stageText = m.autoStage ? (RELOGIN_STAGE_LABELS[m.autoStage] || m.autoStage) : '';
+        var hasSavedPwd = Boolean(m.vaultProfile && m.vaultProfile.has_password);
+        var hasSavedMFA = Boolean(m.vaultProfile && m.vaultProfile.has_mfa_secret);
         body = modeTabsHtml +
           (!m.authSvcConfigured ? '<div class="cpa-afl-notice warn">尚未配置 <strong>codex-auth-service</strong>（base_url / service_token），请先在 OAuth 页面完成配置，或切换至「浏览器链接」。</div>' : '') +
+          (hasSavedPwd ? '<div class="cpa-afl-notice ok">已从导入记录中读取到该账号的加密密码' + (hasSavedMFA ? '与 TOTP 密钥' : '') + '，留空即可直接重登（填写新值将更新保险库记录）。</div>' : '') +
           '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
             '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">账号邮箱</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="email" type="email" placeholder="name@example.com" value="' + escapeHtml(m.autoForm.email) + '"></label>' +
-            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">账号密码</span><input class="cpa-afl-input" data-afl-relogin-field="password" type="password" placeholder="输入密码" value="' + escapeHtml(m.autoForm.password) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">账号密码' + (hasSavedPwd ? ' (已记录，可留空)' : '') + '</span><input class="cpa-afl-input" data-afl-relogin-field="password" type="password" placeholder="' + (hasSavedPwd ? '留空使用已保存密码' : '输入密码') + '" value="' + escapeHtml(m.autoForm.password) + '"></label>' +
           '</div>' +
           '<div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">' +
-            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">TOTP 密钥 (可选)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="mfa_secret" type="password" placeholder="Base32 MFA Secret" value="' + escapeHtml(m.autoForm.mfa_secret) + '"></label>' +
+            '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">TOTP 密钥' + (hasSavedMFA ? ' (已记录，可留空)' : ' (可选)') + '</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="mfa_secret" type="password" placeholder="' + (hasSavedMFA ? '留空使用已保存 MFA 密钥' : 'Base32 MFA Secret') + '" value="' + escapeHtml(m.autoForm.mfa_secret) + '"></label>' +
             '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">工作区策略</span>' +
               '<select class="cpa-afl-input" data-afl-relogin-field="workspace_policy">' +
                 '<option value="auto" ' + (m.autoForm.workspace_policy === 'auto' ? 'selected' : '') + '>auto（自动）</option>' +
-                '<option value="personal" ' + (m.autoForm.workspace_policy === 'personal' ? 'selected' : '') + '>personal（个人）</option>' +
-                '<option value="org" ' + (m.autoForm.workspace_policy === 'org' ? 'selected' : '') + '>org（组织/团队）</option>' +
+                '<option value="prefer_personal" ' + (m.autoForm.workspace_policy === 'prefer_personal' ? 'selected' : '') + '>prefer_personal（个人优先）</option>' +
+                '<option value="prefer_organization" ' + (m.autoForm.workspace_policy === 'prefer_organization' ? 'selected' : '') + '>prefer_organization（组织优先）</option>' +
               '</select>' +
             '</label>' +
           '</div>' +
           '<label style="display:flex;flex-direction:column;gap:4px;"><span style="font-weight:600;">本次登录代理 (可选，留空继承凭据/全局代理)</span><input class="cpa-afl-input cpa-afl-mono" data-afl-relogin-field="proxy_url" type="text" placeholder="socks5://127.0.0.1:7890" value="' + escapeHtml(m.autoForm.proxy_url) + '"></label>' +
           '<div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px;">' +
-            '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="cpa-afl-chk" data-afl-relogin-check="bind_siwc" ' + (m.autoForm.bind_siwc ? 'checked' : '') + '><span>同时绑定/刷新 SIWC</span></label>' +
+            '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="cpa-afl-chk" data-afl-relogin-check="login_codex" ' + (m.autoForm.login_codex ? 'checked' : '') + '><span>重登 Codex OAuth</span></label>' +
+            '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="cpa-afl-chk" data-afl-relogin-check="bind_siwc" ' + (m.autoForm.bind_siwc ? 'checked' : '') + '><span>重登/绑定 SIWC</span></label>' +
             '<label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;"><input type="checkbox" class="cpa-afl-chk" data-afl-relogin-check="save_for_auto_relogin" ' + (m.autoForm.save_for_auto_relogin ? 'checked' : '') + '><span>保存到自动重登保险库</span></label>' +
           '</div>' +
           (m.autoMsg || stageText ? '<div class="cpa-afl-notice ' + (m.autoErr ? 'err' : (m.autoBusy ? '' : 'ok')) + '">' + escapeHtml(m.autoMsg || '') + (stageText ? (' · 阶段：' + escapeHtml(stageText)) : '') + '</div>' : '');

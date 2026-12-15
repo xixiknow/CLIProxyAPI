@@ -146,3 +146,51 @@ func TestAuthServiceAccountVaultUsesEnvKeyOverride(t *testing.T) {
 		t.Fatalf("decrypt with env key failed: err=%v secrets=%#v", errGet, secrets)
 	}
 }
+
+func TestAuthServiceAccountVaultFindMatch(t *testing.T) {
+	authDir := t.TempDir()
+	vault := NewAuthServiceAccountVault(authDir)
+
+	pwd1 := "PassWorkspaceOne!"
+	mfa1 := "JBSWY3DPEHPK3PXP"
+	acct1 := "ws_team_1"
+	if _, err := vault.Upsert(AuthServiceAccountUpsert{
+		AuthID:    "codex-1db0ba5c-alice@example.com-plus.json",
+		Email:     "alice@example.com",
+		Password:  &pwd1,
+		MFASecret: &mfa1,
+		AccountID: &acct1,
+	}); err != nil {
+		t.Fatalf("Upsert 1 failed: %v", err)
+	}
+
+	// Exact auth_id match.
+	p, s, err := vault.FindMatch("codex-1db0ba5c-alice@example.com-plus.json", "", "", true)
+	if err != nil || p == nil || s == nil || s.Password != pwd1 || s.MFASecret != mfa1 {
+		t.Fatalf("exact match failed: p=%#v s=%#v err=%v", p, s, err)
+	}
+
+	// Case-insensitive / basename match.
+	p, s, err = vault.FindMatch("subdir/CODEX-1DB0BA5C-ALICE@EXAMPLE.COM-PLUS.JSON", "", "", true)
+	if err != nil || p == nil || s == nil || s.Password != pwd1 {
+		t.Fatalf("case-insensitive basename match failed: p=%#v s=%#v err=%v", p, s, err)
+	}
+
+	// Plan-type filename changed (plus -> team), matches by email + account_id.
+	p, s, err = vault.FindMatch("codex-1db0ba5c-alice@example.com-team.json", "ALICE@EXAMPLE.COM", "ws_team_1", true)
+	if err != nil || p == nil || s == nil || s.Password != pwd1 || s.MFASecret != mfa1 {
+		t.Fatalf("email+account_id fallback failed: p=%#v s=%#v err=%v", p, s, err)
+	}
+
+	// Different workspace under the same OpenAI email falls back by email.
+	p, s, err = vault.FindMatch("codex-other-alice@example.com-free.json", "alice@example.com", "ws_personal_2", true)
+	if err != nil || p == nil || s == nil || s.Password != pwd1 || s.MFASecret != mfa1 {
+		t.Fatalf("email fallback failed: p=%#v s=%#v err=%v", p, s, err)
+	}
+
+	// Non-matching account returns nil without error.
+	p, s, err = vault.FindMatch("codex-missing.json", "bob@example.com", "ws_other", true)
+	if err != nil || p != nil || s != nil {
+		t.Fatalf("expected nil for unknown account, got p=%#v s=%#v err=%v", p, s, err)
+	}
+}

@@ -104,6 +104,7 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 		return nil, false, nil
 	}
 	coreauth.NormalizeCredentialMetadata(metadata)
+	codex.NormalizeSIWCOnlyMetadata(metadata)
 	if errWeight := coreauth.ValidateAuthWeight(&coreauth.Auth{Metadata: metadata}); errWeight != nil {
 		return nil, false, fmt.Errorf("invalid weight in %s: %w", filepath.Base(fullPath), errWeight)
 	}
@@ -328,15 +329,23 @@ func synthesizeFileAuths(ctx *SynthesisContext, fullPath string, data []byte) ([
 			a.Attributes["base_url"] = kimiauth.ResolveKimiAPIBaseURL(resolvedDomain)
 		}
 	}
-	// For codex auth files, extract plan_type from metadata or JWT id_token.
+	// For codex auth files, extract plan_type from metadata or JWT id_token (outer or SIWC).
 	if provider == "codex" {
 		if ptRaw, ok := metadata["plan_type"].(string); ok && strings.TrimSpace(ptRaw) != "" {
 			a.Attributes["plan_type"] = strings.TrimSpace(ptRaw)
-		} else if idTokenRaw, ok := metadata["id_token"].(string); ok && strings.TrimSpace(idTokenRaw) != "" {
-			if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
-				a.Attributes["plan_type"] = claims.GetPlanType()
-			} else {
-				a.Attributes["plan_type"] = codex.DefaultPlanType
+		} else {
+			idTokenRaw, _ := metadata["id_token"].(string)
+			if strings.TrimSpace(idTokenRaw) == "" {
+				if siwcMap, okSIWC := metadata["siwc"].(map[string]any); okSIWC {
+					idTokenRaw, _ = siwcMap["id_token"].(string)
+				}
+			}
+			if strings.TrimSpace(idTokenRaw) != "" {
+				if claims, errParse := codex.ParseJWTToken(idTokenRaw); errParse == nil && claims != nil {
+					a.Attributes["plan_type"] = claims.GetPlanType()
+				} else {
+					a.Attributes["plan_type"] = codex.DefaultPlanType
+				}
 			}
 		}
 	}

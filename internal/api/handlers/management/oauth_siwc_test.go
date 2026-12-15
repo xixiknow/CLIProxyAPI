@@ -21,6 +21,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/auth/codex"
 	"github.com/router-for-me/CLIProxyAPI/v8/internal/config"
+	sdkAuth "github.com/router-for-me/CLIProxyAPI/v8/sdk/auth"
 	coreauth "github.com/router-for-me/CLIProxyAPI/v8/sdk/cliproxy/auth"
 )
 
@@ -1256,4 +1257,77 @@ func TestSIWCBindProxyEndToEndAndValidation(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestSIWCBindStandaloneBrowserLogin(t *testing.T) {
+	store := newOAuthSessionStore(time.Minute)
+	replaceOAuthSessionStoreForTest(t, store)
+
+	dir := t.TempDir()
+	tokenStore := sdkAuth.NewFileTokenStore()
+	tokenStore.SetBaseDir(dir)
+	cfg := &config.Config{AuthDir: dir}
+	manager := coreauth.NewManager(tokenStore, nil, nil)
+	manager.SetConfig(cfg)
+
+	service := &testSIWCOAuth{inputs: make(chan siwcExchangeInput, 2)}
+	h := NewHandler(cfg, "", manager)
+	h.tokenStore = tokenStore
+	h.siwcOAuthFactory = func(_ *config.Config, _ string) siwcOAuthService { return service }
+
+	router := gin.New()
+	router.POST("/bind", h.StartSIWCBind)
+	router.POST("/callback", h.PostOAuthCallbackV8)
+	router.GET("/status", h.GetAuthStatus)
+
+	wStart := siwcRequest(t, router, http.MethodPost, "/bind", map[string]any{"standalone": true})
+	if wStart.Code != http.StatusOK {
+		t.Fatalf("standalone start failed: %d %s", wStart.Code, wStart.Body.String())
+	}
+	var started struct {
+		State      string `json:"state"`
+		URL        string `json:"url"`
+		Flow       string `json:"flow"`
+		Standalone bool   `json:"standalone"`
+	}
+	if err := json.Unmarshal(wStart.Body.Bytes(), &started); err != nil {
+		t.Fatal(err)
+	}
+	if started.State == "" || started.URL == "" || started.Flow != "siwc_only" || !started.Standalone {
+		t.Fatalf("unexpected standalone start response: %#v", started)
+	}
+	session, ok := store.Get(started.State)
+	if !ok || session.SIWC == nil {
+		t.Fatalf("missing standalone SIWC session")
+	}
+
+	wCB := siwcRequest(t, router, http.MethodPost, "/callback", map[string]any{
+		"redirect_url": siwcCallbackURL(started.State),
+	})
+	if wCB.Code != http.StatusOK {
+		t.Fatalf("standalone callback failed: %d %s", wCB.Code, wCB.Body.String())
+	}
+	waitSIWCExchange(t, session.SIWC)
+
+	reqSt := httptest.NewRequest(http.MethodGet, "/status?state="+started.State, nil)
+	rrSt := httptest.NewRecorder()
+	router.ServeHTTP(rrSt, reqSt)
+	var st map[string]any
+	if err := json.Unmarshal(rrSt.Body.Bytes(), &st); err != nil {
+		t.Fatal(err)
+	}
+	if st["status"] != "ok" || st["siwc_bound"] != true || st["auth_id"] == "" {
+		t.Fatalf("unexpected standalone status: %#v", st)
+	}
+	authID, _ := st["auth_id"].(string)
+	saved, okSaved := manager.GetByID(authID)
+	if !okSaved || saved == nil {
+		t.Fatalf("expected standalone SIWC auth %q registered in manager", authID)
+	}
+	if !coreauth.IsCodexUseSIWC(saved) || codexMetadataHasOuterTokens(saved.Metadata) || !codexMetadataHasSIWCTokens(saved.Metadata) {
+		t.Fatalf("expected SIWC-only credential, got metadata=%#v", saved.Metadata)
+	}
+	if !siwcBindEligible(saved) {
+		t.Fatal("expected standalone SIWC credential to be eligible for subsequent SIWC re-bind")
+	}
 }

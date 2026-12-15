@@ -186,6 +186,58 @@ func (h *Handler) doCodexWhamRequestWithRefresh(ctx context.Context, auth *corea
 	return auth, status, respBody, nil
 }
 
+func mapCodexUpstreamErrorStatus(upstreamStatus int) int {
+	switch upstreamStatus {
+	case http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusConflict,
+		http.StatusUnprocessableEntity,
+		http.StatusTooManyRequests:
+		return upstreamStatus
+	default:
+		// Use 424 Failed Dependency rather than 502 Bad Gateway so reverse proxies
+		// such as Cloudflare pass the diagnostic JSON body through unmodified.
+		return http.StatusFailedDependency
+	}
+}
+
+func extractCodexUpstreamErrorMessage(upstreamStatus int, body []byte, action string) string {
+	trimmed := strings.TrimSpace(string(body))
+	if trimmed != "" {
+		var parsed map[string]any
+		dec := json.NewDecoder(bytes.NewReader(body))
+		dec.UseNumber()
+		if err := dec.Decode(&parsed); err == nil && parsed != nil {
+			if msg := stringVal(parsed["message"]); msg != "" {
+				return msg
+			}
+			if detailStr := stringVal(parsed["detail"]); detailStr != "" {
+				return detailStr
+			}
+			if detailMap, ok := parsed["detail"].(map[string]any); ok {
+				if msg := firstNonEmpty(stringVal(detailMap["message"]), stringVal(detailMap["error"]), stringVal(detailMap["code"])); msg != "" {
+					return msg
+				}
+			}
+			if errMap, ok := parsed["error"].(map[string]any); ok {
+				if msg := firstNonEmpty(stringVal(errMap["message"]), stringVal(errMap["code"])); msg != "" {
+					return msg
+				}
+			}
+			if errStr := stringVal(parsed["error"]); errStr != "" {
+				return errStr
+			}
+		}
+		if len(trimmed) > 512 {
+			trimmed = trimmed[:512]
+		}
+		return trimmed
+	}
+	return fmt.Sprintf("upstream %s returned status %d", action, upstreamStatus)
+}
+
 // RefreshCodexQuotaV8 fetches live /wham/usage and /wham/rate-limit-reset-credits for one Codex credential,
 // persists the result into the server-side quota snapshot cache, and returns the updated credential view.
 func (h *Handler) RefreshCodexQuotaV8(c *gin.Context) {
@@ -201,12 +253,15 @@ func (h *Handler) RefreshCodexQuotaV8(c *gin.Context) {
 	var errUsage error
 	targetAuth, usageStatus, usageBody, errUsage = h.doCodexWhamRequestWithRefresh(ctx, targetAuth, http.MethodGet, codexWhamUsageURL, nil)
 	if errUsage != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to query upstream usage: %v", errUsage)})
+		log.WithError(errUsage).Warnf("codex quota refresh failed for %s", targetAuth.ID)
+		c.JSON(http.StatusFailedDependency, gin.H{"error": fmt.Sprintf("failed to query upstream usage: %v", errUsage)})
 		return
 	}
 	if usageStatus < 200 || usageStatus >= 300 {
-		c.JSON(http.StatusBadGateway, gin.H{
-			"error":           fmt.Sprintf("upstream usage returned status %d", usageStatus),
+		msg := extractCodexUpstreamErrorMessage(usageStatus, usageBody, "usage")
+		log.Warnf("codex quota refresh upstream error for %s: status=%d msg=%s", targetAuth.ID, usageStatus, msg)
+		c.JSON(mapCodexUpstreamErrorStatus(usageStatus), gin.H{
+			"error":           msg,
 			"upstream_status": usageStatus,
 		})
 		return
@@ -273,22 +328,14 @@ func (h *Handler) ConsumeCodexResetCreditV8(c *gin.Context) {
 	var errConsume error
 	targetAuth, consumeStatus, consumeBody, errConsume = h.doCodexWhamRequestWithRefresh(ctx, targetAuth, http.MethodPost, codexWhamResetConsumeURL, redeemPayload)
 	if errConsume != nil {
-		c.JSON(http.StatusBadGateway, gin.H{"error": fmt.Sprintf("failed to consume reset credit: %v", errConsume)})
+		log.WithError(errConsume).Warnf("codex reset credit consume failed for %s", targetAuth.ID)
+		c.JSON(http.StatusFailedDependency, gin.H{"error": fmt.Sprintf("failed to consume reset credit: %v", errConsume)})
 		return
 	}
 	if consumeStatus < 200 || consumeStatus >= 300 {
-		msg := strings.TrimSpace(string(consumeBody))
-		if len(msg) > 512 {
-			msg = msg[:512]
-		}
-		if msg == "" {
-			msg = fmt.Sprintf("upstream reset consume returned status %d", consumeStatus)
-		}
-		httpCode := http.StatusBadGateway
-		if consumeStatus == http.StatusUnauthorized || consumeStatus == http.StatusForbidden || consumeStatus == http.StatusTooManyRequests {
-			httpCode = consumeStatus
-		}
-		c.JSON(httpCode, gin.H{
+		msg := extractCodexUpstreamErrorMessage(consumeStatus, consumeBody, "reset consume")
+		log.Warnf("codex reset credit consume upstream error for %s: status=%d msg=%s", targetAuth.ID, consumeStatus, msg)
+		c.JSON(mapCodexUpstreamErrorStatus(consumeStatus), gin.H{
 			"error":           msg,
 			"upstream_status": consumeStatus,
 		})

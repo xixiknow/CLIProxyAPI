@@ -272,19 +272,7 @@ func (v *AuthServiceAccountVault) List() ([]*AuthServiceAccountProfile, error) {
 	return out, nil
 }
 
-// Get returns a cloned profile and optionally its decrypted secrets.
-func (v *AuthServiceAccountVault) Get(authID string, includeSecrets bool) (*AuthServiceAccountProfile, *AuthServiceAccountSecrets, error) {
-	authID = strings.TrimSpace(authID)
-	if authID == "" {
-		return nil, nil, nil
-	}
-	v.mu.Lock()
-	defer v.mu.Unlock()
-	doc, errLoad := v.loadLocked()
-	if errLoad != nil {
-		return nil, nil, errLoad
-	}
-	p := doc.Accounts[authID]
+func (v *AuthServiceAccountVault) decryptProfileLocked(p *AuthServiceAccountProfile, includeSecrets bool) (*AuthServiceAccountProfile, *AuthServiceAccountSecrets, error) {
 	if p == nil {
 		return nil, nil, nil
 	}
@@ -304,6 +292,128 @@ func (v *AuthServiceAccountVault) Get(authID string, includeSecrets bool) (*Auth
 		return nil, nil, errMFA
 	}
 	return cloneProfile(p), &AuthServiceAccountSecrets{Password: pwd, MFASecret: mfa}, nil
+}
+
+// Get returns a cloned profile and optionally its decrypted secrets.
+func (v *AuthServiceAccountVault) Get(authID string, includeSecrets bool) (*AuthServiceAccountProfile, *AuthServiceAccountSecrets, error) {
+	authID = strings.TrimSpace(authID)
+	if authID == "" {
+		return nil, nil, nil
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	doc, errLoad := v.loadLocked()
+	if errLoad != nil {
+		return nil, nil, errLoad
+	}
+	return v.decryptProfileLocked(doc.Accounts[authID], includeSecrets)
+}
+
+func pickMostRecentProfile(candidates []*AuthServiceAccountProfile) *AuthServiceAccountProfile {
+	if len(candidates) == 0 {
+		return nil
+	}
+	best := candidates[0]
+	for _, c := range candidates[1:] {
+		if c == nil {
+			continue
+		}
+		if best == nil {
+			best = c
+			continue
+		}
+		if (c.PasswordEnc != "") != (best.PasswordEnc != "") {
+			if c.PasswordEnc != "" {
+				best = c
+			}
+			continue
+		}
+		if c.UpdatedAt.After(best.UpdatedAt) {
+			best = c
+		} else if c.UpdatedAt.Equal(best.UpdatedAt) && c.AuthID < best.AuthID {
+			best = c
+		}
+	}
+	return best
+}
+
+// FindMatch resolves a managed profile by exact authID first, then case-insensitive
+// authID/basename, then (email + accountID), and finally by email.
+func (v *AuthServiceAccountVault) FindMatch(authID, email, accountID string, includeSecrets bool) (*AuthServiceAccountProfile, *AuthServiceAccountSecrets, error) {
+	authID = strings.TrimSpace(authID)
+	email = strings.TrimSpace(email)
+	accountID = strings.TrimSpace(accountID)
+	if authID == "" && email == "" {
+		return nil, nil, nil
+	}
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	doc, errLoad := v.loadLocked()
+	if errLoad != nil {
+		return nil, nil, errLoad
+	}
+	if len(doc.Accounts) == 0 {
+		return nil, nil, nil
+	}
+
+	// 1. Exact auth_id match.
+	if authID != "" {
+		if p := doc.Accounts[authID]; p != nil {
+			return v.decryptProfileLocked(p, includeSecrets)
+		}
+	}
+
+	// 2. Case-insensitive auth_id or basename match (handles subdir paths and Windows filename casing).
+	if authID != "" {
+		authBase := filepath.Base(authID)
+		var idMatches []*AuthServiceAccountProfile
+		for k, p := range doc.Accounts {
+			if p == nil {
+				continue
+			}
+			if strings.EqualFold(k, authID) || strings.EqualFold(filepath.Base(k), authBase) {
+				idMatches = append(idMatches, p)
+			}
+		}
+		if len(idMatches) == 1 {
+			return v.decryptProfileLocked(idMatches[0], includeSecrets)
+		}
+	}
+
+	// 3. Case-insensitive email + exact account_id match.
+	if email != "" && accountID != "" {
+		var exactAcctMatches []*AuthServiceAccountProfile
+		for _, p := range doc.Accounts {
+			if p == nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(p.Email), email) && strings.TrimSpace(p.AccountID) == accountID {
+				exactAcctMatches = append(exactAcctMatches, p)
+			}
+		}
+		if best := pickMostRecentProfile(exactAcctMatches); best != nil {
+			return v.decryptProfileLocked(best, includeSecrets)
+		}
+	}
+
+	// 4. Case-insensitive email match (OpenAI password & MFA belong to the email login).
+	if email != "" {
+		var emailMatches []*AuthServiceAccountProfile
+		for _, p := range doc.Accounts {
+			if p == nil {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(p.Email), email) {
+				emailMatches = append(emailMatches, p)
+			}
+		}
+		if best := pickMostRecentProfile(emailMatches); best != nil {
+			return v.decryptProfileLocked(best, includeSecrets)
+		}
+	}
+
+	return nil, nil, nil
 }
 
 // AuthServiceAccountUpsert describes an upsert operation into the vault.

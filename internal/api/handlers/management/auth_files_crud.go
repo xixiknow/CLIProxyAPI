@@ -321,6 +321,136 @@ func (h *Handler) writeAuthFile(ctx context.Context, name string, data []byte) e
 	return nil
 }
 
+type codexUploadVaultCredentials struct {
+	Email        string
+	Password     string
+	MFASecret    string
+	AccountID    string
+	ProxyURL     string
+	HasOuter     bool
+	MaintainSIWC bool
+}
+
+func extractCodexUploadVaultCredentials(data []byte) ([]byte, *codexUploadVaultCredentials) {
+	var fieldBuf [12]ojson.Result
+	fields := ojson.GetManyBytesNoCopy(
+		fieldBuf[:0],
+		data,
+		"type",
+		"email",
+		"account_id",
+		"password",
+		"account_password",
+		"mfa_secret",
+		"totp_secret",
+		"proxy_url",
+		"use_siwc",
+		"siwc.refresh_token",
+		"access_token",
+		"refresh_token",
+	)
+	if !strings.EqualFold(strings.TrimSpace(fields[0].String()), "codex") {
+		return data, nil
+	}
+	password := strings.Clone(fields[3].String())
+	if password == "" {
+		password = strings.Clone(fields[4].String())
+	}
+	if password == "" {
+		return data, nil
+	}
+	mfaSecret := strings.TrimSpace(strings.Clone(fields[5].String()))
+	if mfaSecret == "" {
+		mfaSecret = strings.TrimSpace(strings.Clone(fields[6].String()))
+	}
+	if mfaSecret != "" {
+		if _, errMFA := codex.NormalizeAuthServiceMFASecret(mfaSecret); errMFA != nil {
+			log.Warnf("ignoring invalid mfa_secret in uploaded codex auth file: %v", errMFA)
+			mfaSecret = ""
+		}
+	}
+	doc := ojson.NewDoc(data)
+	for _, key := range []string{"password", "account_password", "mfa_secret", "totp_secret"} {
+		_ = doc.Delete(key)
+	}
+	hasOuter := strings.TrimSpace(fields[10].String()) != "" || strings.TrimSpace(fields[11].String()) != ""
+	maintainSIWC := (fields[8].Exists() && fields[8].Type == ojson.True) || strings.TrimSpace(fields[9].String()) != ""
+	creds := &codexUploadVaultCredentials{
+		Email:        strings.TrimSpace(strings.Clone(fields[1].String())),
+		Password:     password,
+		MFASecret:    mfaSecret,
+		AccountID:    strings.TrimSpace(strings.Clone(fields[2].String())),
+		ProxyURL:     strings.TrimSpace(strings.Clone(fields[7].String())),
+		HasOuter:     hasOuter,
+		MaintainSIWC: maintainSIWC,
+	}
+	return doc.Bytes(), creds
+}
+
+func (h *Handler) enrollCodexUploadVaultCredentials(auths []*coreauth.Auth, creds *codexUploadVaultCredentials) {
+	if h == nil || creds == nil || creds.Password == "" {
+		return
+	}
+	cfg := h.configSnapshot()
+	if cfg == nil {
+		return
+	}
+	m := h.ensureAuthServiceMaintainer()
+	vault, errVault := m.getVault(cfg)
+	if errVault != nil {
+		log.Warnf("failed to open auto-relogin vault during codex auth upload: %v", errVault)
+		return
+	}
+	for _, auth := range auths {
+		if auth == nil || !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
+			continue
+		}
+		authID := strings.TrimSpace(auth.ID)
+		if authID == "" {
+			authID = strings.TrimSpace(auth.FileName)
+		}
+		if authID == "" {
+			continue
+		}
+		authEmailVal, authAccountID := authIdentityEmailAndAccountID(auth)
+		email := firstNonEmpty(strings.TrimSpace(authEmailVal), creds.Email)
+		if email == "" {
+			continue
+		}
+		acctID := firstNonEmpty(strings.TrimSpace(authAccountID), creds.AccountID)
+		pwd := creds.Password
+		maintainCodex := creds.HasOuter || !creds.MaintainSIWC
+		enabled := true
+		upsertIn := codex.AuthServiceAccountUpsert{
+			AuthID:        authID,
+			Email:         email,
+			Password:      &pwd,
+			MaintainCodex: &maintainCodex,
+			Enabled:       &enabled,
+			ResetFailure:  true,
+		}
+		if creds.MFASecret != "" {
+			mfa := creds.MFASecret
+			upsertIn.MFASecret = &mfa
+		}
+		if acctID != "" {
+			upsertIn.AccountID = &acctID
+		}
+		if creds.ProxyURL != "" {
+			if validated, errProxy := validateOAuthSessionProxyURL(creds.ProxyURL); errProxy == nil && validated != "" {
+				upsertIn.ProxyURL = &validated
+			}
+		}
+		if creds.MaintainSIWC {
+			siwcFlag := true
+			upsertIn.MaintainSIWC = &siwcFlag
+		}
+		if _, errUpsert := vault.Upsert(upsertIn); errUpsert != nil {
+			log.Warnf("failed to persist uploaded codex vault profile for %s: %v", authID, errUpsert)
+		}
+	}
+}
+
 func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte) error {
 	h.v8AuthUploadMu.Lock()
 	defer h.v8AuthUploadMu.Unlock()
@@ -333,7 +463,10 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	}
 	dst = filepath.Clean(dst)
 
-	auths, metadata, errBuild := h.buildAuthsFromFileDataV8(dst, data)
+	normalizedData, _ := codex.NormalizeSIWCOnlyJSONBytes(data)
+	writeData, extractedVaultCreds := extractCodexUploadVaultCredentials(normalizedData)
+
+	auths, metadata, errBuild := h.buildAuthsFromFileDataV8(dst, writeData)
 	if errBuild != nil {
 		return errBuild
 	}
@@ -342,11 +475,14 @@ func (h *Handler) writeAuthFileV8(ctx context.Context, name string, data []byte)
 	release := h.beginSIWCFileMutation(ctx, dst)
 	defer release()
 
-	if errWrite := h.writeAuthFileBytesV8(dst, data, needCodexLock); errWrite != nil {
+	if errWrite := h.writeAuthFileBytesV8(dst, writeData, needCodexLock); errWrite != nil {
 		return fmt.Errorf("failed to write file: %w", errWrite)
 	}
 	if errReconcile := h.reconcileV8UploadedAuths(ctx, dst, auths); errReconcile != nil {
 		return errReconcile
+	}
+	if extractedVaultCreds != nil {
+		h.enrollCodexUploadVaultCredentials(auths, extractedVaultCreds)
 	}
 	if h.postAuthPersistHook != nil {
 		for _, auth := range auths {

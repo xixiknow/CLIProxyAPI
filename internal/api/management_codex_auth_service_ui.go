@@ -87,6 +87,11 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       password: '',
       mfa_secret: ''
     },
+    showVaultBatchImport: false,
+    vaultBatchText: '',
+    vaultBatchBusy: false,
+    vaultBatchStatusText: '',
+    vaultBatchStatusErr: false,
 
     // Codex OAuth modal state
     modalMode: 'browser', // 'browser' | 'auto'
@@ -100,6 +105,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       mfa_secret: '',
       workspace_policy: 'auto',
       expected_account_id: '',
+      login_codex: true,
       bind_siwc: false,
       save_for_auto_relogin: true
     },
@@ -116,14 +122,15 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     batchText: '',
     batchConcurrency: 3,
     batchWorkspacePolicy: 'auto',
+    batchLoginCodex: true,
     batchBindSIWC: false,
     batchSaveForAutoRelogin: true,
     batchRunning: false,
     batchStopped: false,
     batchItems: [], // { id, lineNo, email, password, mfa_secret, expected_account_id, status, stage, state, taskId, proxyMode, authId, accountId, planType, siwcBound, siwcError, error }
 
-    // SIWC Bind modal state (existing Codex credentials)
-    siwcModalMode: 'browser', // 'browser' | 'auto'
+    // SIWC Bind modal state (existing Codex credentials or standalone SIWC)
+    siwcModalMode: 'browser', // 'browser' | 'browser_standalone' | 'auto'
     siwcSubTab: 'single',     // 'single' | 'batch'
     siwcShowInlineConfig: false,
     siwcTargets: [],
@@ -134,8 +141,19 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       email: '',
       password: '',
       mfa_secret: '',
+      workspace_policy: 'auto',
       agent_name: '',
       save_for_auto_relogin: true
+    },
+    siwcBrowserStandalone: {
+      loading: false,
+      url: '',
+      state: '',
+      callbackUrl: '',
+      submitting: false,
+      result: null,
+      statusText: '',
+      statusErr: false
     },
     siwcSingleBusy: false,
     siwcSingleState: '',
@@ -158,6 +176,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
   var batchPollTimers = {};
   var batchSeq = 0;
   var siwcSinglePollTimer = null;
+  var siwcStandaloneBrowserPollTimer = null;
   var siwcBatchPollTimers = {};
   var siwcBatchSeq = 0;
 
@@ -468,6 +487,28 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     }
   }
 
+  function findVaultAccountForTarget(name, email) {
+    if (!Array.isArray(state.accounts) || state.accounts.length === 0) return null;
+    var n = String(name || '').trim();
+    var e = String(email || '').trim().toLowerCase();
+    for (var i = 0; i < state.accounts.length; i++) {
+      var a = state.accounts[i];
+      if (a && n && a.auth_id === n) return a;
+    }
+    var nLow = n.toLowerCase();
+    for (var j = 0; j < state.accounts.length; j++) {
+      var a2 = state.accounts[j];
+      if (a2 && nLow && String(a2.auth_id || '').trim().toLowerCase() === nLow) return a2;
+    }
+    if (e) {
+      for (var k = 0; k < state.accounts.length; k++) {
+        var a3 = state.accounts[k];
+        if (a3 && String(a3.email || '').trim().toLowerCase() === e && a3.has_password) return a3;
+      }
+    }
+    return null;
+  }
+
   function loadAccounts() {
     if (!state.authHeader || !state.authValue || !prevFetch || state.accountsLoading) return;
     state.accountsLoading = true;
@@ -487,9 +528,140 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       state.accounts = (data && Array.isArray(data.accounts)) ? data.accounts : [];
       state.accountsGlobalPausedUntil = (data && data.global_paused_until) ? data.global_paused_until : '';
       renderConfigSection();
+      renderSIWCModalPanel();
     }).catch(function (err) {
       state.accountsLoading = false;
       state.accountsError = '加载维护列表失败: ' + (err && err.message ? err.message : err);
+      renderConfigSection();
+    });
+  }
+
+  function parseVaultBatchEnrollText(raw) {
+    var lines = String(raw || '').split(/\r?\n/);
+    var entries = [];
+    var errors = [];
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i];
+      var trimmed = line.trim();
+      if (!trimmed || trimmed.charAt(0) === '#') continue;
+      var parts;
+      if (line.indexOf('----') !== -1) parts = line.split('----');
+      else if (line.indexOf('\t') !== -1) parts = line.split('\t');
+      else if (line.indexOf('|') !== -1) parts = line.split('|');
+      else if (line.indexOf(',') !== -1) parts = line.split(',');
+      else {
+        errors.push('第 ' + (i + 1) + ' 行缺少分隔符');
+        continue;
+      }
+      var ident = (parts[0] || '').trim();
+      var password = parts[1] !== undefined ? parts[1] : '';
+      var mfa = parts[2] !== undefined ? parts[2].trim() : '';
+      if (!ident || !password) {
+        errors.push('第 ' + (i + 1) + ' 行缺少账号/文件名或密码');
+        continue;
+      }
+      entries.push({ lineNo: i + 1, ident: ident, password: password, mfa_secret: mfa });
+    }
+    return { entries: entries, errors: errors };
+  }
+
+  function runVaultBatchEnroll() {
+    if (!prevFetch || state.vaultBatchBusy) return;
+    var parsed = parseVaultBatchEnrollText(state.vaultBatchText);
+    if (parsed.entries.length === 0) {
+      state.vaultBatchStatusText = parsed.errors.length ? parsed.errors[0] : '请先输入要录入的账号密码列表';
+      state.vaultBatchStatusErr = true;
+      renderConfigSection();
+      return;
+    }
+    state.vaultBatchBusy = true;
+    state.vaultBatchStatusText = '正在匹配现有 Codex 凭证并加密写入保险库...';
+    state.vaultBatchStatusErr = false;
+    renderConfigSection();
+
+    prevFetch(apiURL('/v8/management/credentials'), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      var files = (data && Array.isArray(data.files)) ? data.files : [];
+      var codexFiles = files.filter(function (f) {
+        if (!f || f.runtime_only === true) return false;
+        var p = String(f.provider || f.type || '').toLowerCase();
+        return p === 'codex';
+      });
+      var tasks = [];
+      var unmatched = [];
+      parsed.entries.forEach(function (entry) {
+        var needle = entry.ident.toLowerCase();
+        var matches = codexFiles.filter(function (f) {
+          var fName = String(f.name || '').trim().toLowerCase();
+          var fId = String(f.id || '').trim().toLowerCase();
+          var fEmail = String(f.email || '').trim().toLowerCase();
+          return (fName && fName === needle) || (fId && fId === needle) || (fEmail && fEmail === needle);
+        });
+        if (matches.length === 0) {
+          unmatched.push(entry.ident);
+          return;
+        }
+        matches.forEach(function (f) {
+          var payload = {
+            auth_id: f.id || f.name,
+            email: f.email || (entry.ident.indexOf('@') !== -1 ? entry.ident : ''),
+            password: entry.password,
+            maintain_codex: true,
+            maintain_siwc: Boolean(f.siwc_bound || f.use_siwc),
+            enabled: true,
+            reset_failure: true
+          };
+          if (entry.mfa_secret) payload.mfa_secret = entry.mfa_secret;
+          tasks.push(payload);
+        });
+      });
+      if (tasks.length === 0) {
+        throw new Error('未匹配到任何已导入的 Codex 凭证' + (unmatched.length ? '（例如 ' + unmatched[0] + '）' : ''));
+      }
+      var okCount = 0;
+      var failMsgs = [];
+      var seq = Promise.resolve();
+      tasks.forEach(function (payload) {
+        seq = seq.then(function () {
+          return prevFetch(apiURL('/v8/management/oauth/codex-auth-service/accounts'), {
+            method: 'PUT',
+            headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+            body: JSON.stringify(payload)
+          }).then(function (resp) {
+            return resp.json().catch(function () { return {}; }).then(function (body) {
+              if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+              okCount++;
+            });
+          }).catch(function (err) {
+            failMsgs.push((payload.email || payload.auth_id) + ': ' + (err && err.message ? err.message : err));
+          });
+        });
+      });
+      return seq.then(function () {
+        state.vaultBatchBusy = false;
+        if (okCount > 0 && failMsgs.length === 0 && unmatched.length === 0) {
+          state.vaultBatchText = '';
+          state.vaultBatchStatusText = '已加密录入 ' + okCount + ' 个账号的密码/MFA，后续重登无需再次输入';
+          state.vaultBatchStatusErr = false;
+        } else {
+          var parts = ['已录入 ' + okCount + ' 个'];
+          if (unmatched.length) parts.push('未匹配 ' + unmatched.length + ' 个（' + unmatched.slice(0, 3).join(', ') + '）');
+          if (failMsgs.length) parts.push('失败 ' + failMsgs.length + ' 个（' + failMsgs[0] + '）');
+          state.vaultBatchStatusText = parts.join(' · ');
+          state.vaultBatchStatusErr = failMsgs.length > 0 || okCount === 0;
+        }
+        loadAccounts();
+        renderConfigSection();
+      });
+    }).catch(function (err) {
+      state.vaultBatchBusy = false;
+      state.vaultBatchStatusText = '批量录入失败: ' + (err && err.message ? err.message : err);
+      state.vaultBatchStatusErr = true;
       renderConfigSection();
     });
   }
@@ -610,6 +782,12 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
 
   function startSingleLogin() {
     if (!prevFetch || state.singleBusy) return;
+    if (!state.singleForm.login_codex && !state.singleForm.bind_siwc) {
+      state.singleStatusText = '请至少勾选一项登录目标（Codex 或 SIWC）';
+      state.singleStatusErr = true;
+      renderModalPanel();
+      return;
+    }
     if (!state.singleForm.email.trim() || !state.singleForm.password) {
       state.singleStatusText = '请填写账号邮箱和密码';
       state.singleStatusErr = true;
@@ -633,6 +811,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       mfa_secret: state.singleForm.mfa_secret.trim(),
       workspace_policy: state.singleForm.workspace_policy || state.configForm.workspace_policy || 'auto',
       expected_account_id: state.singleForm.expected_account_id.trim(),
+      login_codex: Boolean(state.singleForm.login_codex),
       bind_siwc: Boolean(state.singleForm.bind_siwc),
       save_for_auto_relogin: Boolean(state.singleForm.save_for_auto_relogin)
     };
@@ -789,6 +968,10 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
 
   function startBatchLogin(itemsOverride) {
     if (!prevFetch || state.batchRunning) return;
+    if (!state.batchLoginCodex && !state.batchBindSIWC) {
+      renderModalPanel();
+      return;
+    }
     var items = itemsOverride;
     if (!items) {
       var parsed = parseBatchText(state.batchText);
@@ -871,6 +1054,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       mfa_secret: item.mfa_secret || '',
       workspace_policy: state.batchWorkspacePolicy || state.configForm.workspace_policy || 'auto',
       expected_account_id: item.expected_account_id || '',
+      login_codex: Boolean(state.batchLoginCodex),
       bind_siwc: Boolean(state.batchBindSIWC),
       save_for_auto_relogin: Boolean(state.batchSaveForAutoRelogin)
     };
@@ -948,6 +1132,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         item.planType = data.plan_type || '';
         item.siwcBound = data.siwc_bound === true;
         item.siwcError = data.siwc_error || '';
+        item.vaultSaved = data.vault_saved === true;
+        item.vaultError = data.vault_error || '';
         // Clear secrets in memory once imported.
         item.password = '';
         item.mfa_secret = '';
@@ -1295,6 +1481,17 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     var headActions = document.createElement('div');
     headActions.className = 'cpa-cas-actions';
 
+    var enrollBtn = document.createElement('button');
+    enrollBtn.type = 'button';
+    enrollBtn.className = 'cpa-cas-btn sm';
+    enrollBtn.disabled = !state.authValue;
+    enrollBtn.textContent = state.showVaultBatchImport ? '收起批量录入' : '批量录入账密/MFA';
+    enrollBtn.addEventListener('click', function () {
+      state.showVaultBatchImport = !state.showVaultBatchImport;
+      renderConfigSection();
+    });
+    headActions.appendChild(enrollBtn);
+
     var refreshBtn = document.createElement('button');
     refreshBtn.type = 'button';
     refreshBtn.className = 'cpa-cas-btn sm';
@@ -1313,6 +1510,41 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
 
     head.appendChild(headActions);
     sec.appendChild(head);
+
+    if (state.showVaultBatchImport) {
+      var vbBox = document.createElement('div');
+      vbBox.className = 'cpa-cas-inline-edit';
+      var vbLbl = document.createElement('label');
+      vbLbl.className = 'cpa-cas-label';
+      vbLbl.textContent = '为已导入的 Codex 凭据批量补充账号密码/MFA（每行：邮箱或文件名----密码----TOTP密钥(可选)）';
+      var vbTa = document.createElement('textarea');
+      vbTa.className = 'cpa-cas-textarea';
+      vbTa.autocomplete = 'off';
+      vbTa.spellcheck = false;
+      vbTa.disabled = state.vaultBatchBusy;
+      vbTa.placeholder = 'alice@example.com----password----BASE32TOTPSECRET\ncodex-xxxx-bob@example.com-team.json----password';
+      vbTa.value = state.vaultBatchText;
+      vbTa.addEventListener('input', function (e) { state.vaultBatchText = e.target.value; });
+      vbBox.appendChild(vbLbl);
+      vbBox.appendChild(vbTa);
+      if (state.vaultBatchStatusText) {
+        var vbStatus = document.createElement('div');
+        vbStatus.className = 'cpa-cas-banner ' + (state.vaultBatchStatusErr ? 'err' : 'ok');
+        vbStatus.textContent = state.vaultBatchStatusText;
+        vbBox.appendChild(vbStatus);
+      }
+      var vbActs = document.createElement('div');
+      vbActs.className = 'cpa-cas-actions';
+      var vbRunBtn = document.createElement('button');
+      vbRunBtn.type = 'button';
+      vbRunBtn.className = 'cpa-cas-btn sm primary';
+      vbRunBtn.disabled = state.vaultBatchBusy || !state.authValue;
+      vbRunBtn.textContent = state.vaultBatchBusy ? '录入中...' : '匹配并加密保存';
+      vbRunBtn.addEventListener('click', runVaultBatchEnroll);
+      vbActs.appendChild(vbRunBtn);
+      vbBox.appendChild(vbActs);
+      sec.appendChild(vbBox);
+    }
 
     if (state.accountsGlobalPausedUntil) {
       var pauseBanner = document.createElement('div');
@@ -1371,6 +1603,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       var codexLabel = 'Codex: ' + (acc.codex_status || 'unknown');
       var codexKind = '';
       if (acc.codex_status === 'healthy') { codexLabel = 'Codex: 正常'; codexKind = 'ok'; }
+      else if (acc.codex_status === 'siwc_only') { codexLabel = 'Codex: 仅 SIWC'; codexKind = 'ok'; }
       else if (acc.codex_status === 'dropped') { codexLabel = 'Codex: 已掉线'; codexKind = 'err'; }
       else if (acc.codex_status === 'disabled') { codexLabel = 'Codex: 已禁用'; codexKind = ''; }
       else if (acc.codex_status === 'missing') { codexLabel = 'Codex: 凭证缺失'; codexKind = 'warn'; }
@@ -1875,6 +2108,24 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     gridWs.appendChild(acctWrap);
     stack.appendChild(gridWs);
 
+    var loginModeRow = document.createElement('div');
+    loginModeRow.className = 'cpa-cas-maint-toggles';
+
+    var loginCodexLbl = document.createElement('label');
+    loginCodexLbl.className = 'cpa-cas-check';
+    var loginCodexCb = document.createElement('input');
+    loginCodexCb.type = 'checkbox';
+    loginCodexCb.checked = Boolean(state.singleForm.login_codex);
+    loginCodexCb.disabled = state.singleBusy;
+    loginCodexCb.setAttribute('data-cpa-cas-single-login-codex', '1');
+    loginCodexCb.addEventListener('change', function (e) {
+      state.singleForm.login_codex = Boolean(e.target.checked);
+      renderModalPanel();
+    });
+    loginCodexLbl.appendChild(loginCodexCb);
+    loginCodexLbl.appendChild(document.createTextNode('登录 Codex OAuth'));
+    loginModeRow.appendChild(loginCodexLbl);
+
     var bindSIWCLbl = document.createElement('label');
     bindSIWCLbl.className = 'cpa-cas-check';
     var bindSIWCCb = document.createElement('input');
@@ -1882,10 +2133,21 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     bindSIWCCb.checked = Boolean(state.singleForm.bind_siwc);
     bindSIWCCb.disabled = state.singleBusy;
     bindSIWCCb.setAttribute('data-cpa-cas-single-bind-siwc', '1');
-    bindSIWCCb.addEventListener('change', function (e) { state.singleForm.bind_siwc = Boolean(e.target.checked); });
+    bindSIWCCb.addEventListener('change', function (e) {
+      state.singleForm.bind_siwc = Boolean(e.target.checked);
+      renderModalPanel();
+    });
     bindSIWCLbl.appendChild(bindSIWCCb);
-    bindSIWCLbl.appendChild(document.createTextNode('登录成功后自动绑定 SIWC（Sign in with ChatGPT）'));
-    stack.appendChild(bindSIWCLbl);
+    bindSIWCLbl.appendChild(document.createTextNode('登录 / 绑定 SIWC'));
+    loginModeRow.appendChild(bindSIWCLbl);
+    stack.appendChild(loginModeRow);
+
+    if (!state.singleForm.login_codex && !state.singleForm.bind_siwc) {
+      var modeWarn = document.createElement('div');
+      modeWarn.className = 'cpa-cas-banner warn';
+      modeWarn.textContent = '请至少勾选一项登录目标（可单独登录 Codex、单独登录 SIWC，或两者同时登录）。';
+      stack.appendChild(modeWarn);
+    }
 
     var saveAutoLbl = document.createElement('label');
     saveAutoLbl.className = 'cpa-cas-check';
@@ -1896,7 +2158,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     saveAutoCb.setAttribute('data-cpa-cas-single-save-auto-relogin', '1');
     saveAutoCb.addEventListener('change', function (e) { state.singleForm.save_for_auto_relogin = Boolean(e.target.checked); });
     saveAutoLbl.appendChild(saveAutoCb);
-    saveAutoLbl.appendChild(document.createTextNode('托管账号以便掉线后自动重登（本地 AES-256-GCM 加密保存）'));
+    saveAutoLbl.appendChild(document.createTextNode('导入时加密记录账号/密码/MFA（重登免再输入，支持掉线自动重登）'));
     stack.appendChild(saveAutoLbl);
 
     if (state.singleBusy) {
@@ -1936,6 +2198,11 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         addInfo('SIWC: 已绑定' + (r.siwc_client_id ? ' (' + r.siwc_client_id + ')' : ''));
       } else if (r.siwc_error) {
         addInfo('SIWC 绑定失败: ' + r.siwc_error);
+      }
+      if (r.vault_saved === true) {
+        addInfo('保险库: 已加密记录账号密码/MFA（后续重登无需再次输入）');
+      } else if (r.vault_error) {
+        addInfo('保险库保存失败: ' + r.vault_error);
       }
       stack.appendChild(okBox);
     } else if (state.singleStatusText && state.singleStatusErr) {
@@ -2058,6 +2325,24 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     gridOpts.appendChild(polWrap);
     stack.appendChild(gridOpts);
 
+    var batchModeRow = document.createElement('div');
+    batchModeRow.className = 'cpa-cas-maint-toggles';
+
+    var batchCodexLbl = document.createElement('label');
+    batchCodexLbl.className = 'cpa-cas-check';
+    var batchCodexCb = document.createElement('input');
+    batchCodexCb.type = 'checkbox';
+    batchCodexCb.checked = Boolean(state.batchLoginCodex);
+    batchCodexCb.disabled = state.batchRunning;
+    batchCodexCb.setAttribute('data-cpa-cas-batch-login-codex', '1');
+    batchCodexCb.addEventListener('change', function (e) {
+      state.batchLoginCodex = Boolean(e.target.checked);
+      renderModalPanel();
+    });
+    batchCodexLbl.appendChild(batchCodexCb);
+    batchCodexLbl.appendChild(document.createTextNode('登录 Codex OAuth'));
+    batchModeRow.appendChild(batchCodexLbl);
+
     var batchSIWCLbl = document.createElement('label');
     batchSIWCLbl.className = 'cpa-cas-check';
     var batchSIWCCb = document.createElement('input');
@@ -2065,10 +2350,21 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     batchSIWCCb.checked = Boolean(state.batchBindSIWC);
     batchSIWCCb.disabled = state.batchRunning;
     batchSIWCCb.setAttribute('data-cpa-cas-batch-bind-siwc', '1');
-    batchSIWCCb.addEventListener('change', function (e) { state.batchBindSIWC = Boolean(e.target.checked); });
+    batchSIWCCb.addEventListener('change', function (e) {
+      state.batchBindSIWC = Boolean(e.target.checked);
+      renderModalPanel();
+    });
     batchSIWCLbl.appendChild(batchSIWCCb);
-    batchSIWCLbl.appendChild(document.createTextNode('每个账号登录成功后自动绑定 SIWC（Sign in with ChatGPT）'));
-    stack.appendChild(batchSIWCLbl);
+    batchSIWCLbl.appendChild(document.createTextNode('登录 / 绑定 SIWC'));
+    batchModeRow.appendChild(batchSIWCLbl);
+    stack.appendChild(batchModeRow);
+
+    if (!state.batchLoginCodex && !state.batchBindSIWC) {
+      var batchModeWarn = document.createElement('div');
+      batchModeWarn.className = 'cpa-cas-banner warn';
+      batchModeWarn.textContent = '请至少勾选一项批量登录目标（可只登 Codex、只登 SIWC，或同时登录）。';
+      stack.appendChild(batchModeWarn);
+    }
 
     var batchAutoLbl = document.createElement('label');
     batchAutoLbl.className = 'cpa-cas-check';
@@ -2079,7 +2375,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     batchAutoCb.setAttribute('data-cpa-cas-batch-save-auto-relogin', '1');
     batchAutoCb.addEventListener('change', function (e) { state.batchSaveForAutoRelogin = Boolean(e.target.checked); });
     batchAutoLbl.appendChild(batchAutoCb);
-    batchAutoLbl.appendChild(document.createTextNode('批量托管账号以便掉线后自动重登（本地 AES-256-GCM 加密保存）'));
+    batchAutoLbl.appendChild(document.createTextNode('批量导入时加密记录账号/密码/MFA（重登免再输入，支持掉线自动重登）'));
     stack.appendChild(batchAutoLbl);
 
     if (state.batchItems.length > 0) {
@@ -2115,8 +2411,10 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
           if (it.planType) suffix.push(it.planType);
           if (it.siwcBound) suffix.push('SIWC');
           else if (it.siwcError) suffix.push('SIWC失败: ' + it.siwcError);
+          if (it.vaultSaved) suffix.push('已记录账密');
+          else if (it.vaultError) suffix.push('入库失败');
           txt = '已导入' + (suffix.length ? ' (' + suffix.join(' · ') + ')' : '');
-          tip = it.siwcError ? ('Codex 已导入，SIWC 绑定失败: ' + it.siwcError) : txt;
+          tip = it.siwcError ? ('Codex 已导入，SIWC 绑定失败: ' + it.siwcError) : (it.vaultError ? ('凭据已导入，保险库记录失败: ' + it.vaultError) : txt);
         } else if (it.status === 'running') {
           cls += ' run';
           txt = STAGE_LABELS[it.stage] || it.stage || '进行中';
@@ -2153,7 +2451,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       var startBatchBtn = document.createElement('button');
       startBatchBtn.type = 'button';
       startBatchBtn.className = 'cpa-cas-btn primary';
-      startBatchBtn.disabled = !state.configured;
+      startBatchBtn.disabled = !state.configured || (!state.batchLoginCodex && !state.batchBindSIWC);
       startBatchBtn.textContent = '开始批量登录';
       startBatchBtn.addEventListener('click', function () { startBatchLogin(); });
       actions.appendChild(startBatchBtn);
@@ -2217,11 +2515,15 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         var p = String(f.provider || f.type || '').toLowerCase();
         return p === 'codex' && f.runtime_only !== true;
       });
-      if (!state.siwcSingleForm.name && state.siwcTargets.length > 0) {
-        var first = state.siwcTargets[0];
-        state.siwcSingleForm.name = first.name || first.id || '';
-        if (!state.siwcSingleForm.email && first.email) {
-          state.siwcSingleForm.email = first.email;
+      if (!state.siwcSingleForm.name) {
+        if (state.siwcTargets.length > 0) {
+          var first = state.siwcTargets[0];
+          state.siwcSingleForm.name = first.name || first.id || '';
+          if (!state.siwcSingleForm.email && first.email) {
+            state.siwcSingleForm.email = first.email;
+          }
+        } else {
+          state.siwcSingleForm.name = '__standalone__';
         }
       }
       renderSIWCModalPanel();
@@ -2240,13 +2542,21 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
 
   function startSIWCSingleBind() {
     if (!prevFetch || state.siwcSingleBusy) return;
-    if (!state.siwcSingleForm.name.trim()) {
-      state.siwcSingleStatusText = '请选择要绑定 SIWC 的 Codex 凭证';
+    var isStandalone = state.siwcSingleForm.name === '__standalone__';
+    if (!isStandalone && !state.siwcSingleForm.name.trim()) {
+      state.siwcSingleStatusText = '请选择目标 Codex 凭证或选择新建独立 SIWC 凭据';
       state.siwcSingleStatusErr = true;
       renderSIWCModalPanel();
       return;
     }
-    if (!state.siwcSingleForm.password) {
+    if (isStandalone && !state.siwcSingleForm.email.trim()) {
+      state.siwcSingleStatusText = '独立登录 SIWC 时请填写账号邮箱';
+      state.siwcSingleStatusErr = true;
+      renderSIWCModalPanel();
+      return;
+    }
+    var vaultAcc = findVaultAccountForTarget(isStandalone ? '' : state.siwcSingleForm.name, state.siwcSingleForm.email);
+    if (!state.siwcSingleForm.password && !(vaultAcc && vaultAcc.has_password)) {
       state.siwcSingleStatusText = '请填写账号密码';
       state.siwcSingleStatusErr = true;
       renderSIWCModalPanel();
@@ -2259,18 +2569,23 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     state.siwcSingleTaskId = '';
     state.siwcSingleStage = 'submitting';
     state.siwcSingleProxyMode = '';
-    state.siwcSingleStatusText = '正在提交 SIWC 自动绑定任务...';
+    state.siwcSingleStatusText = isStandalone ? '正在提交独立 SIWC 登录任务...' : '正在提交 SIWC 自动绑定任务...';
     state.siwcSingleStatusErr = false;
     renderSIWCModalPanel();
 
     var payload = {
-      name: state.siwcSingleForm.name.trim(),
       email: state.siwcSingleForm.email.trim(),
       password: state.siwcSingleForm.password,
       mfa_secret: state.siwcSingleForm.mfa_secret.trim(),
       agent_name: state.siwcSingleForm.agent_name.trim(),
       save_for_auto_relogin: Boolean(state.siwcSingleForm.save_for_auto_relogin)
     };
+    if (isStandalone) {
+      payload.standalone = true;
+      payload.workspace_policy = state.siwcSingleForm.workspace_policy || state.configForm.workspace_policy || 'auto';
+    } else {
+      payload.name = state.siwcSingleForm.name.trim();
+    }
     if (loginProxy) {
       payload.proxy_url = loginProxy;
     }
@@ -2397,15 +2712,12 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       else if (line.indexOf('\t') !== -1) parts = line.split('\t');
       else if (line.indexOf('|') !== -1) parts = line.split('|');
       else if (line.indexOf(',') !== -1) parts = line.split(',');
-      else {
-        errors.push('第 ' + (i + 1) + ' 行缺少分隔符');
-        continue;
-      }
+      else parts = [trimmed];
       var ident = (parts[0] || '').trim();
       var password = parts[1] !== undefined ? parts[1] : '';
       var mfa = parts[2] !== undefined ? parts[2].trim() : '';
-      if (!ident || !password) {
-        errors.push('第 ' + (i + 1) + ' 行缺少凭证标识/邮箱或密码');
+      if (!ident) {
+        errors.push('第 ' + (i + 1) + ' 行缺少凭证标识/邮箱');
         continue;
       }
       var matched = resolveSIWCBatchTarget(ident);
@@ -2417,12 +2729,20 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         errors.push('第 ' + (i + 1) + ' 行邮箱匹配到 ' + matched.count + ' 个凭证，请改用凭证文件名：' + ident);
         continue;
       }
+      var matchedName = matched.name || matched.id;
+      var matchedEmail = matched.email || (ident.indexOf('@') !== -1 ? ident : '');
+      var vaultAcc = findVaultAccountForTarget(matchedName, matchedEmail);
+      if (!password && !(vaultAcc && vaultAcc.has_password)) {
+        errors.push('第 ' + (i + 1) + ' 行缺少密码（且未在保险库中找到记录）：' + ident);
+        continue;
+      }
       valid.push({
         id: ++siwcBatchSeq,
-        name: matched.name || matched.id,
-        email: matched.email || (ident.indexOf('@') !== -1 ? ident : ''),
+        name: matchedName,
+        email: matchedEmail,
         password: password,
         mfa_secret: mfa,
+        useVault: !password && Boolean(vaultAcc && vaultAcc.has_password),
         status: 'queued',
         stage: 'queued',
         state: '',
@@ -2452,7 +2772,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
   function retryFailedSIWCBatchItems() {
     if (state.siwcBatchRunning) return;
     var failed = state.siwcBatchItems.filter(function (it) {
-      return (it.status === 'error' || it.status === 'canceled') && it.password;
+      return (it.status === 'error' || it.status === 'canceled') && (it.password || it.useVault);
     });
     if (failed.length === 0) return;
     failed.forEach(function (it) {
@@ -2652,6 +2972,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       needsRender = true;
       if (state.authValue && !state.configLoaded && !state.loadingConfig) loadConfig();
       if (state.authValue && !state.siwcTargetsLoaded && !state.siwcTargetsLoading) loadSIWCTargets();
+      if (state.authValue && !state.accountsLoaded && !state.accountsLoading) loadAccounts();
     }
 
     applySIWCModalVisibility(dialog, nativeView, autoHost);
@@ -2659,22 +2980,253 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       renderSIWCModalSwitcher(switcher, dialog, nativeView, autoHost);
       if (state.siwcModalMode === 'auto') {
         renderSIWCModalPanelInto(autoHost);
+      } else if (state.siwcModalMode === 'browser_standalone') {
+        renderSIWCStandaloneBrowserInto(autoHost);
       }
     }
   }
 
+  function stopSIWCStandaloneBrowserPoll() {
+    if (siwcStandaloneBrowserPollTimer) {
+      clearTimeout(siwcStandaloneBrowserPollTimer);
+      siwcStandaloneBrowserPollTimer = null;
+    }
+  }
+
+  function startSIWCStandaloneBrowserLogin() {
+    var b = state.siwcBrowserStandalone;
+    if (!prevFetch || b.loading) return;
+    stopSIWCStandaloneBrowserPoll();
+    b.loading = true;
+    b.url = '';
+    b.state = '';
+    b.result = null;
+    b.statusText = '正在生成独立 SIWC 授权链接...';
+    b.statusErr = false;
+    renderSIWCModalPanel();
+
+    var payload = { standalone: true };
+    var loginProxy = getOAuthPageLoginProxy();
+    if (loginProxy) payload.proxy_url = loginProxy;
+
+    prevFetch(apiURL('/v8/management/oauth/siwc/bind'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify(payload)
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function (data) {
+      b.loading = false;
+      b.url = data.url || '';
+      b.state = data.state || '';
+      b.statusText = '请打开下方链接完成登录，并将回调 URL 粘贴到下方提交';
+      b.statusErr = false;
+      renderSIWCModalPanel();
+      if (b.state) scheduleSIWCStandaloneBrowserPoll();
+    }).catch(function (err) {
+      b.loading = false;
+      b.statusText = '生成链接失败: ' + (err && err.message ? err.message : err);
+      b.statusErr = true;
+      renderSIWCModalPanel();
+    });
+  }
+
+  function submitSIWCStandaloneBrowserCallback() {
+    var b = state.siwcBrowserStandalone;
+    if (!prevFetch || b.submitting) return;
+    var raw = String(b.callbackUrl || '').trim();
+    if (!raw) {
+      b.statusText = '请先粘贴浏览器回调 URL';
+      b.statusErr = true;
+      renderSIWCModalPanel();
+      return;
+    }
+    b.submitting = true;
+    b.statusText = '正在提交回调并换取 SIWC 凭据...';
+    b.statusErr = false;
+    renderSIWCModalPanel();
+
+    prevFetch(apiURL('/v8/management/oauth/callback'), {
+      method: 'POST',
+      headers: authHeaders({ 'Content-Type': 'application/json', 'Accept': 'application/json' }),
+      body: JSON.stringify({ provider: 'codex', state: b.state || '', redirect_url: raw })
+    }).then(function (resp) {
+      return resp.json().catch(function () { return {}; }).then(function (body) {
+        if (!resp.ok) throw new Error((body && body.error) || ('HTTP ' + resp.status));
+        return body;
+      });
+    }).then(function () {
+      b.submitting = false;
+      b.callbackUrl = '';
+      b.statusText = '回调已提交，正在保存独立 SIWC 凭据...';
+      b.statusErr = false;
+      renderSIWCModalPanel();
+      if (b.state) scheduleSIWCStandaloneBrowserPoll();
+    }).catch(function (err) {
+      b.submitting = false;
+      b.statusText = '提交回调失败: ' + (err && err.message ? err.message : err);
+      b.statusErr = true;
+      renderSIWCModalPanel();
+    });
+  }
+
+  function scheduleSIWCStandaloneBrowserPoll() {
+    stopSIWCStandaloneBrowserPoll();
+    if (!state.siwcBrowserStandalone.state) return;
+    siwcStandaloneBrowserPollTimer = setTimeout(pollSIWCStandaloneBrowserStatus, 1200);
+  }
+
+  function pollSIWCStandaloneBrowserStatus() {
+    var b = state.siwcBrowserStandalone;
+    if (!b.state || !prevFetch) return;
+    var activeState = b.state;
+    prevFetch(apiURL('/v8/management/oauth/status?state=' + encodeURIComponent(activeState)), {
+      method: 'GET',
+      headers: authHeaders({ 'Accept': 'application/json' })
+    }).then(function (resp) {
+      if (!resp.ok) throw new Error('HTTP ' + resp.status);
+      return resp.json();
+    }).then(function (data) {
+      if (b.state !== activeState) return;
+      if (data.status === 'wait') {
+        scheduleSIWCStandaloneBrowserPoll();
+        return;
+      }
+      stopSIWCStandaloneBrowserPoll();
+      if (data.status === 'ok') {
+        b.result = data;
+        b.statusText = '独立 SIWC 登录成功，凭据已保存';
+        b.statusErr = false;
+        loadSIWCTargets();
+      } else {
+        b.statusText = '独立 SIWC 登录失败: ' + (data.error || 'unknown error');
+        b.statusErr = true;
+      }
+      renderSIWCModalPanel();
+    }).catch(function () {
+      stopSIWCStandaloneBrowserPoll();
+    });
+  }
+
+  function renderSIWCStandaloneBrowserInto(host) {
+    host.innerHTML = '';
+    var b = state.siwcBrowserStandalone;
+    var stack = document.createElement('div');
+    stack.className = 'cpa-cas-stack';
+    stack.appendChild(buildSIWCProxyNote());
+
+    var hint = document.createElement('div');
+    hint.className = 'cpa-cas-hint';
+    hint.textContent = '无需先登录 Codex OAuth，直接通过浏览器授权创建仅包含 SIWC 的独立 Codex 凭据（自动开启 use_siwc）。';
+    stack.appendChild(hint);
+
+    if (b.url) {
+      var urlBox = document.createElement('div');
+      urlBox.className = 'cpa-cas-banner';
+      var code = document.createElement('div');
+      code.className = 'cpa-cas-code';
+      code.textContent = b.url;
+      urlBox.appendChild(code);
+      stack.appendChild(urlBox);
+
+      var cbWrap = document.createElement('div');
+      cbWrap.className = 'cpa-cas-field';
+      var cbLbl = document.createElement('label');
+      cbLbl.className = 'cpa-cas-label';
+      cbLbl.textContent = '粘贴授权完成后的回调 URL';
+      var cbIn = document.createElement('input');
+      cbIn.type = 'text';
+      cbIn.className = 'cpa-cas-input';
+      cbIn.placeholder = 'http://localhost:1455/auth/callback?code=...&state=...&client_id=...';
+      cbIn.value = b.callbackUrl;
+      cbIn.disabled = b.submitting;
+      cbIn.addEventListener('input', function (e) { b.callbackUrl = e.target.value; });
+      cbWrap.appendChild(cbLbl);
+      cbWrap.appendChild(cbIn);
+      stack.appendChild(cbWrap);
+    }
+
+    if (b.result) {
+      var okBox = document.createElement('div');
+      okBox.className = 'cpa-cas-banner ok';
+      var okT = document.createElement('strong');
+      okT.textContent = '独立 SIWC 凭据已创建';
+      okBox.appendChild(okT);
+      if (b.result.auth_id) {
+        var d1 = document.createElement('div');
+        d1.className = 'cpa-cas-code';
+        d1.textContent = '文件: ' + b.result.auth_id;
+        okBox.appendChild(d1);
+      }
+      if (b.result.email) {
+        var d2 = document.createElement('div');
+        d2.className = 'cpa-cas-code';
+        d2.textContent = '邮箱: ' + b.result.email;
+        okBox.appendChild(d2);
+      }
+      stack.appendChild(okBox);
+    } else if (b.statusText) {
+      var stBox = document.createElement('div');
+      stBox.className = 'cpa-cas-banner ' + (b.statusErr ? 'err' : '');
+      stBox.textContent = b.statusText;
+      stack.appendChild(stBox);
+    }
+
+    var acts = document.createElement('div');
+    acts.className = 'cpa-cas-actions';
+    var genBtn = document.createElement('button');
+    genBtn.type = 'button';
+    genBtn.className = 'cpa-cas-btn ' + (b.url ? '' : 'primary');
+    genBtn.disabled = b.loading;
+    genBtn.textContent = b.loading ? '生成中...' : (b.url ? '重新生成链接' : '生成独立 SIWC 登录链接');
+    genBtn.addEventListener('click', startSIWCStandaloneBrowserLogin);
+    acts.appendChild(genBtn);
+
+    if (b.url) {
+      var openLink = document.createElement('a');
+      openLink.className = 'cpa-cas-btn';
+      openLink.href = b.url;
+      openLink.target = '_blank';
+      openLink.rel = 'noopener';
+      openLink.textContent = '打开登录页';
+      acts.appendChild(openLink);
+
+      var subBtn = document.createElement('button');
+      subBtn.type = 'button';
+      subBtn.className = 'cpa-cas-btn primary';
+      subBtn.disabled = b.submitting;
+      subBtn.textContent = b.submitting ? '提交中...' : '提交回调';
+      subBtn.addEventListener('click', submitSIWCStandaloneBrowserCallback);
+      acts.appendChild(subBtn);
+    }
+    if (b.result) {
+      var viewBtn = document.createElement('button');
+      viewBtn.type = 'button';
+      viewBtn.className = 'cpa-cas-btn';
+      viewBtn.textContent = '查看凭证';
+      viewBtn.addEventListener('click', function () { navigateTo('/auth-files'); });
+      acts.appendChild(viewBtn);
+    }
+    stack.appendChild(acts);
+    host.appendChild(stack);
+  }
+
   function applySIWCModalVisibility(dialog, nativeView, autoHost) {
     var footer = dialog.querySelector('.modal-footer');
-    var isAuto = state.siwcModalMode === 'auto';
-    if (nativeView) nativeView.style.display = isAuto ? 'none' : '';
-    if (footer) footer.style.display = isAuto ? 'none' : '';
-    if (autoHost) autoHost.style.display = isAuto ? '' : 'none';
+    var isCustom = state.siwcModalMode === 'auto' || state.siwcModalMode === 'browser_standalone';
+    if (nativeView) nativeView.style.display = isCustom ? 'none' : '';
+    if (footer) footer.style.display = isCustom ? 'none' : '';
+    if (autoHost) autoHost.style.display = isCustom ? '' : 'none';
   }
 
   function renderSIWCModalSwitcher(switcher, dialog, nativeView, autoHost) {
     switcher.innerHTML = '';
     [
       { id: 'browser', label: '浏览器绑定' },
+      { id: 'browser_standalone', label: '浏览器独立登录 SIWC' },
       { id: 'auto', label: '自动绑定 (Auth Service)' }
     ].forEach(function (tab) {
       var btn = document.createElement('button');
@@ -2689,7 +3241,10 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
         if (state.siwcModalMode === 'auto') {
           if (state.authValue && !state.configLoaded && !state.loadingConfig) loadConfig();
           if (state.authValue && !state.siwcTargetsLoading) loadSIWCTargets();
+          if (state.authValue && !state.accountsLoading) loadAccounts();
           renderSIWCModalPanelInto(autoHost);
+        } else if (state.siwcModalMode === 'browser_standalone') {
+          renderSIWCStandaloneBrowserInto(autoHost);
         }
       });
       switcher.appendChild(btn);
@@ -2703,6 +3258,8 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     if (!autoHost) return;
     if (state.siwcModalMode === 'auto') {
       renderSIWCModalPanelInto(autoHost);
+    } else if (state.siwcModalMode === 'browser_standalone') {
+      renderSIWCStandaloneBrowserInto(autoHost);
     }
   }
 
@@ -2815,37 +3372,48 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     targetWrap.className = 'cpa-cas-field';
     var targetLbl = document.createElement('label');
     targetLbl.className = 'cpa-cas-label';
-    targetLbl.textContent = '目标 Codex 凭证';
+    targetLbl.textContent = '目标 Codex 凭证 / 独立登录';
     var sel = document.createElement('select');
     sel.className = 'cpa-cas-select';
     sel.disabled = state.siwcSingleBusy || state.siwcTargetsLoading;
-    if (state.siwcTargets.length === 0) {
-      var emptyOpt = document.createElement('option');
-      emptyOpt.value = '';
-      emptyOpt.textContent = state.siwcTargetsLoading ? '加载 Codex 凭证中...' : '暂无可绑定 SIWC 的 Codex 凭证';
-      sel.appendChild(emptyOpt);
-    } else {
-      state.siwcTargets.forEach(function (t) {
-        var name = t.name || t.id || '';
-        var o = document.createElement('option');
-        o.value = name;
-        var stLabel = t.siwc_bound ? (t.use_siwc ? '已启用' : '已绑定') : '未绑定';
-        o.textContent = (t.email ? t.email + ' · ' : '') + name + ' [' + stLabel + ']';
-        if (state.siwcSingleForm.name === name) o.selected = true;
-        sel.appendChild(o);
-      });
-    }
+    var standaloneOpt = document.createElement('option');
+    standaloneOpt.value = '__standalone__';
+    standaloneOpt.textContent = '＋ 新建独立 SIWC 凭据（无需现有 Codex）';
+    if (state.siwcSingleForm.name === '__standalone__') standaloneOpt.selected = true;
+    sel.appendChild(standaloneOpt);
+    state.siwcTargets.forEach(function (t) {
+      var name = t.name || t.id || '';
+      var o = document.createElement('option');
+      o.value = name;
+      var stLabel = t.siwc_only ? '仅 SIWC' : (t.siwc_bound ? (t.use_siwc ? '已启用' : '已绑定') : '未绑定');
+      o.textContent = (t.email ? t.email + ' · ' : '') + name + ' [' + stLabel + ']';
+      if (state.siwcSingleForm.name === name) o.selected = true;
+      sel.appendChild(o);
+    });
     sel.addEventListener('change', function (e) {
       state.siwcSingleForm.name = e.target.value;
-      var found = state.siwcTargets.find(function (x) { return (x.name || x.id) === e.target.value; });
-      if (found && found.email) {
-        state.siwcSingleForm.email = found.email;
+      if (e.target.value !== '__standalone__') {
+        var found = state.siwcTargets.find(function (x) { return (x.name || x.id) === e.target.value; });
+        if (found && found.email) {
+          state.siwcSingleForm.email = found.email;
+        }
       }
       renderSIWCModalPanel();
     });
     targetWrap.appendChild(targetLbl);
     targetWrap.appendChild(sel);
     stack.appendChild(targetWrap);
+
+    var isStandaloneSIWC = state.siwcSingleForm.name === '__standalone__';
+    var matchedVaultAcc = findVaultAccountForTarget(isStandaloneSIWC ? '' : state.siwcSingleForm.name, state.siwcSingleForm.email);
+    var hasVaultPwd = Boolean(matchedVaultAcc && matchedVaultAcc.has_password);
+    var hasVaultMFA = Boolean(matchedVaultAcc && matchedVaultAcc.has_mfa_secret);
+    if (hasVaultPwd) {
+      var vHint = document.createElement('div');
+      vHint.className = 'cpa-cas-banner ok';
+      vHint.textContent = '已从保险库找到该账号记录的密码' + (hasVaultMFA ? '与 TOTP 密钥' : '') + '，留空即可直接绑定 SIWC。';
+      stack.appendChild(vHint);
+    }
 
     var gridCred = document.createElement('div');
     gridCred.className = 'cpa-cas-grid2';
@@ -2854,11 +3422,11 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     emailWrap.className = 'cpa-cas-field';
     var emailLbl = document.createElement('label');
     emailLbl.className = 'cpa-cas-label';
-    emailLbl.textContent = '账号邮箱（默认取自凭证）';
+    emailLbl.textContent = isStandaloneSIWC ? '账号邮箱（必填）' : '账号邮箱（默认取自凭证）';
     var emailIn = document.createElement('input');
     emailIn.type = 'email';
     emailIn.className = 'cpa-cas-input';
-    emailIn.placeholder = '留空自动使用凭证邮箱';
+    emailIn.placeholder = isStandaloneSIWC ? 'account@example.com' : '留空自动使用凭证邮箱';
     emailIn.value = state.siwcSingleForm.email;
     emailIn.disabled = state.siwcSingleBusy;
     emailIn.addEventListener('input', function (e) { state.siwcSingleForm.email = e.target.value; });
@@ -2869,12 +3437,12 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     pwdWrap.className = 'cpa-cas-field';
     var pwdLbl = document.createElement('label');
     pwdLbl.className = 'cpa-cas-label';
-    pwdLbl.textContent = '账号密码';
+    pwdLbl.textContent = hasVaultPwd ? '账号密码（已记录，可留空）' : '账号密码';
     var pwdIn = document.createElement('input');
     pwdIn.type = 'password';
     pwdIn.autocomplete = 'off';
     pwdIn.className = 'cpa-cas-input';
-    pwdIn.placeholder = '登录密码（勾选托管时本地加密保存）';
+    pwdIn.placeholder = hasVaultPwd ? '留空使用已保存密码' : '登录密码（勾选托管时本地加密保存）';
     pwdIn.value = state.siwcSingleForm.password;
     pwdIn.disabled = state.siwcSingleBusy;
     pwdIn.addEventListener('input', function (e) { state.siwcSingleForm.password = e.target.value; });
@@ -2892,12 +3460,12 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     mfaWrap.className = 'cpa-cas-field';
     var mfaLbl = document.createElement('label');
     mfaLbl.className = 'cpa-cas-label';
-    mfaLbl.textContent = 'TOTP 密钥（可选）';
+    mfaLbl.textContent = hasVaultMFA ? 'TOTP 密钥（已记录，可留空）' : 'TOTP 密钥（可选）';
     var mfaIn = document.createElement('input');
     mfaIn.type = 'password';
     mfaIn.autocomplete = 'off';
     mfaIn.className = 'cpa-cas-input';
-    mfaIn.placeholder = 'Base32 2FA 密钥';
+    mfaIn.placeholder = hasVaultMFA ? '留空使用已保存 MFA 密钥' : 'Base32 2FA 密钥';
     mfaIn.value = state.siwcSingleForm.mfa_secret;
     mfaIn.disabled = state.siwcSingleBusy;
     mfaIn.addEventListener('input', function (e) { state.siwcSingleForm.mfa_secret = e.target.value; });
@@ -2992,7 +3560,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       startBtn.type = 'button';
       startBtn.className = 'cpa-cas-btn primary';
       startBtn.disabled = !state.configured || !state.siwcSingleForm.name;
-      startBtn.textContent = '开始自动绑定 SIWC';
+      startBtn.textContent = isStandaloneSIWC ? '开始独立登录 SIWC' : '开始自动绑定 SIWC';
       startBtn.addEventListener('click', startSIWCSingleBind);
       actions.appendChild(startBtn);
       if (state.siwcSingleResult) {
@@ -3014,7 +3582,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
     textWrap.className = 'cpa-cas-field';
     var lbl = document.createElement('label');
     lbl.className = 'cpa-cas-label';
-    lbl.textContent = '批量绑定列表（邮箱或凭证文件名----密码----TOTP密钥(可选)）';
+    lbl.textContent = '批量绑定列表（已入库账号可只填邮箱/文件名，否则填：邮箱或文件名----密码----TOTP密钥(可选)）';
     var ta = document.createElement('textarea');
     ta.className = 'cpa-cas-textarea';
     ta.autocomplete = 'off';
@@ -3164,7 +3732,7 @@ const managementCodexAuthServiceUIScript = `<script id="cpa-codex-auth-service-u
       actions.appendChild(startBtn);
 
       var hasRetryable = state.siwcBatchItems.some(function (it) {
-        return (it.status === 'error' || it.status === 'canceled') && Boolean(it.password);
+        return (it.status === 'error' || it.status === 'canceled') && (Boolean(it.password) || Boolean(it.useVault));
       });
       if (hasRetryable) {
         var retryBtn = document.createElement('button');

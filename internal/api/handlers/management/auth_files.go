@@ -984,7 +984,13 @@ func (h *Handler) buildAuthFileEntryLocked(auth *coreauth.Auth, quota authFileQu
 		accessToken, _ := section["access_token"].(string)
 		refreshToken, _ := section["refresh_token"].(string)
 		clientID, _ := section["client_id"].(string)
-		entry["siwc_bound"] = strings.TrimSpace(accessToken) != "" && strings.TrimSpace(refreshToken) != "" && strings.TrimSpace(clientID) != ""
+		siwcBound := strings.TrimSpace(accessToken) != "" && strings.TrimSpace(refreshToken) != "" && strings.TrimSpace(clientID) != ""
+		entry["siwc_bound"] = siwcBound
+		outerAccess, _ := auth.Metadata["access_token"].(string)
+		outerRefresh, _ := auth.Metadata["refresh_token"].(string)
+		hasOuter := strings.TrimSpace(outerAccess) != "" || strings.TrimSpace(outerRefresh) != ""
+		entry["codex_outer_bound"] = hasOuter
+		entry["siwc_only"] = !hasOuter && siwcBound
 		if expiry, okExpiry := auth.SIWCExpirationTime(); okExpiry {
 			entry["siwc_expires_at"] = expiry.UTC().Format(time.RFC3339)
 		}
@@ -1165,11 +1171,15 @@ func extractCodexIDTokenClaims(auth *coreauth.Auth) gin.H {
 	if !strings.EqualFold(strings.TrimSpace(auth.Provider), "codex") {
 		return nil
 	}
-	idTokenRaw, ok := auth.Metadata["id_token"].(string)
-	if !ok {
-		return nil
-	}
+	idTokenRaw, _ := auth.Metadata["id_token"].(string)
 	idToken := strings.TrimSpace(idTokenRaw)
+	if idToken == "" {
+		if section, okSIWC := auth.Metadata["siwc"].(map[string]any); okSIWC {
+			if siwcID, okID := section["id_token"].(string); okID {
+				idToken = strings.TrimSpace(siwcID)
+			}
+		}
+	}
 	if idToken == "" {
 		return nil
 	}
